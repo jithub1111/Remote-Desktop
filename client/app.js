@@ -12,7 +12,7 @@ const stage = $("stage"), canvas = $("screen"), ctx = canvas.getContext("2d");
 const cursorEl = $("cursor"), statusEl = $("status");
 
 const settings = Object.assign(
-  { quality: 60, fps: 20, res: "auto", speed: 1, follow: false, mode: "touch" },
+  { quality: 60, fps: 20, res: "auto", speed: 1, follow: false, mode: "touch", adaptive: true },
   store.get("settings", {})
 );
 
@@ -20,6 +20,12 @@ let token = store.get("token", null);
 let ws = null, wsOpened = false, reconnectDelay = 500, reconnectTimer = null;
 let monitors = [], currentMonitor = 1;
 let cursor = { x: 0.5, y: 0.5 };
+// Trackpad moves are drawn right away (prediction) and confirmed by the host:
+// each "rel" carries a sequence number, and the host echoes the last one it applied.
+let relSeq = 0;
+let pendingRel = [];
+let hostCursor = { x: 0.5, y: 0.5 };
+let stats = null;
 // view transform: screen pixel = offset + framePixel * scale
 const view = { zoom: 1, tx: 0, ty: 0, fit: 1 };
 const mods = new Set();      // one-shot modifiers
@@ -98,12 +104,16 @@ function connect() {
   ws.onopen = () => {
     wsOpened = true;
     reconnectDelay = 500;
+    pendingRel = [];
     setStatus("");
     sendConfig();
   };
   ws.onmessage = (ev) => {
     if (typeof ev.data === "string") onJson(JSON.parse(ev.data));
-    else onFrame(ev.data);
+    else {
+      send({ t: "ack" }); // lets the host send the next frame (flow control)
+      onFrame(ev.data);
+    }
   };
   ws.onclose = () => {
     if (!wsOpened) {
@@ -136,7 +146,7 @@ function maxWidth() {
 function sendConfig(extra) {
   send(Object.assign({
     t: "config", quality: +settings.quality, fps: +settings.fps,
-    maxWidth: maxWidth(), follow: settings.follow, monitor: currentMonitor,
+    maxWidth: maxWidth(), follow: settings.follow, monitor: currentMonitor, adaptive: settings.adaptive,
   }, extra || {}));
 }
 
@@ -149,10 +159,46 @@ function onJson(msg) {
     currentMonitor = msg.current;
     renderMonitors();
   } else if (msg.t === "cursor") {
-    cursor = { x: msg.x, y: msg.y };
-    placeCursor();
-    if (settings.mode === "trackpad") keepCursorVisible();
+    hostCursor = { x: msg.x, y: msg.y };
+    pendingRel = pendingRel.filter((r) => r.s > msg.s);
+    applyCursor();
+  } else if (msg.t === "stats") {
+    stats = msg;
+    renderStats();
   }
+}
+
+function applyCursor() {
+  const m = monitors[currentMonitor];
+  let x = hostCursor.x, y = hostCursor.y;
+  if (m && pendingRel.length) {
+    for (const r of pendingRel) { x += r.dx / m.width; y += r.dy / m.height; }
+  }
+  cursor = { x, y };
+  placeCursor();
+  if (settings.mode === "trackpad") keepCursorVisible();
+}
+
+function sendRel(dx, dy) {
+  relSeq += 1;
+  pendingRel.push({ s: relSeq, dx, dy });
+  send({ t: "rel", dx, dy, s: relSeq });
+  applyCursor();
+}
+
+// Absolute moves: draw the pointer where it's going without waiting for the host.
+function sendAbs(type, norm, extra) {
+  pendingRel = [];
+  hostCursor = { x: norm.x, y: norm.y };
+  applyCursor();
+  send(Object.assign({ t: type }, norm, extra || {}));
+}
+
+function renderStats() {
+  const el = $("stats");
+  if (!el || !stats) return;
+  const mbps = (stats.kbps / 1000).toFixed(1);
+  el.textContent = `Delay ${stats.rtt ?? "–"} ms · ${stats.fps} fps · ${mbps} Mbps · quality ${stats.quality}`;
 }
 
 // ---------- Frames ----------
@@ -263,7 +309,7 @@ function throttledMove(p) {
   const now = performance.now();
   if (now - lastMove < 16) return;
   lastMove = now;
-  send(Object.assign({ t: "move" }, toNorm(p.x, p.y)));
+  sendAbs("move", toNorm(p.x, p.y));
 }
 
 const MOUSE_BUTTONS = ["left", "middle", "right"];
@@ -298,7 +344,7 @@ stage.addEventListener("pointerdown", (e) => {
   const p = local(e);
 
   if (e.pointerType === "mouse") {
-    send(Object.assign({ t: "down", b: MOUSE_BUTTONS[e.button] || "left" }, toNorm(p.x, p.y)));
+    sendAbs("down", toNorm(p.x, p.y), { b: MOUSE_BUTTONS[e.button] || "left" });
     return;
   }
 
@@ -312,7 +358,7 @@ stage.addEventListener("pointerdown", (e) => {
       gesture.longPress = setTimeout(() => {
         if (!gesture || gesture.moved || gesture.kind !== "one") return;
         gesture.kind = "done";
-        send(Object.assign({ t: "click", b: "right" }, toNorm(p.x, p.y)));
+        sendAbs("click", toNorm(p.x, p.y), { b: "right" });
         navigator.vibrate && navigator.vibrate(15);
       }, LONG_PRESS_MS);
     }
@@ -341,7 +387,7 @@ stage.addEventListener("pointermove", (e) => {
       clearTimeout(gesture.longPress);
       if (settings.mode === "touch") {
         gesture.dragging = true;
-        send(Object.assign({ t: "down", b: "left" }, toNorm(pt.sx, pt.sy)));
+        sendAbs("down", toNorm(pt.sx, pt.sy), { b: "left" });
       } else if (gesture.secondTap) {
         gesture.dragging = true;
         send({ t: "down", b: "left" });
@@ -351,12 +397,17 @@ stage.addEventListener("pointermove", (e) => {
     if (settings.mode === "touch") {
       throttledMove(p);
     } else {
-      const k = hostPxPerScreenPx() * settings.speed;
-      const v = Math.hypot(dx, dy);
-      const accel = 1 + Math.min(v / 20, 1.5); // faster swipes travel further
-      rel.x += dx * k * accel; rel.y += dy * k * accel;
+      // Acceleration from finger speed (px per ms), smoothed over a few events so that
+      // unevenly spaced touch events don't make the pointer jump.
+      const dt = Math.max(1, e.timeStamp - (gesture.lastT || e.timeStamp - 16));
+      gesture.lastT = e.timeStamp;
+      const v = Math.hypot(dx, dy) / dt;
+      gesture.v = gesture.v === undefined ? v : gesture.v * 0.6 + v * 0.4;
+      const accel = 1 + Math.min(Math.max(gesture.v - 0.25, 0) * 1.6, 2.5);
+      const k = hostPxPerScreenPx() * settings.speed * accel;
+      rel.x += dx * k; rel.y += dy * k;
       const ix = Math.trunc(rel.x), iy = Math.trunc(rel.y);
-      if (ix || iy) { rel.x -= ix; rel.y -= iy; send({ t: "rel", dx: ix, dy: iy }); }
+      if (ix || iy) { rel.x -= ix; rel.y -= iy; sendRel(ix, iy); }
     }
   } else if (gesture.kind === "two" && pointers.size === 2) {
     const [a, b] = [...pointers.values()];
@@ -389,7 +440,7 @@ function endOneFinger(cancel) {
 function onPointerEnd(e) {
   const p = local(e);
   if (e.pointerType === "mouse") {
-    send(Object.assign({ t: "up", b: MOUSE_BUTTONS[e.button] || "left" }, toNorm(p.x, p.y)));
+    sendAbs("up", toNorm(p.x, p.y), { b: MOUSE_BUTTONS[e.button] || "left" });
     return;
   }
   if (!pointers.has(e.pointerId)) return;
@@ -402,7 +453,7 @@ function onPointerEnd(e) {
     const isTap = !gesture.moved && dur < LONG_PRESS_MS && e.type === "pointerup";
     if (isTap) {
       if (settings.mode === "touch") {
-        send(Object.assign({ t: "click", b: "left" }, toNorm(gesture.x, gesture.y)));
+        sendAbs("click", toNorm(gesture.x, gesture.y), { b: "left" });
       } else if (gesture.secondTap) {
         send({ t: "click", b: "left", n: 2 });
       } else {
@@ -551,9 +602,11 @@ $("menuBtn").onclick = () => {
   $("res").value = settings.res;
   $("speed").value = settings.speed;
   $("follow").checked = settings.follow;
+  $("adaptive").checked = settings.adaptive;
+  renderStats();
   dlg.showModal();
 };
-for (const id of ["quality", "fps", "res", "speed", "follow"]) {
+for (const id of ["quality", "fps", "res", "speed", "follow", "adaptive"]) {
   $(id).addEventListener("change", () => {
     const el = $(id);
     settings[id] = el.type === "checkbox" ? el.checked : (id === "res" ? el.value : +el.value);

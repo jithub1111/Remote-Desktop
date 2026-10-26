@@ -83,6 +83,7 @@
     <dialog id="settings">
       <form method="dialog">
         <h2>Settings</h2>
+        <p id="stats" class="stats">Connecting…</p>
         <label>Quality
           <select id="quality">
             <option value="40">Low (fastest)</option>
@@ -91,6 +92,7 @@
             <option value="92">Best</option>
           </select>
         </label>
+        <label class="row"><input id="adaptive" type="checkbox"> Lower quality automatically on slow connections</label>
         <label>Frame rate
           <select id="fps">
             <option value="10">10 fps</option>
