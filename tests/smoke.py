@@ -1,0 +1,84 @@
+"""Smoke test: start the host, log in with the PIN, and receive the monitor list and one frame."""
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import aiohttp
+
+PORT = 8799
+PIN = "135790"
+ROOT = Path(__file__).resolve().parent.parent
+
+
+async def check():
+    async with aiohttp.ClientSession() as s:
+        for _ in range(50):
+            try:
+                async with s.get(f"http://127.0.0.1:{PORT}/") as r:
+                    assert r.status == 200
+                    break
+            except aiohttp.ClientConnectionError:
+                await asyncio.sleep(0.2)
+        async with s.post(f"http://127.0.0.1:{PORT}/api/login", json={"pin": "000000"}) as r:
+            assert r.status == 401, r.status
+        async with s.get(f"http://127.0.0.1:{PORT}/api/ping") as r:
+            assert r.status == 200
+        async with s.post(f"http://127.0.0.1:{PORT}/api/login", json={"pin": PIN}) as r:
+            token = (await r.json())["token"]
+    except_ok = False
+    async with aiohttp.ClientSession() as s:
+        try:
+            await s.ws_connect(f"http://127.0.0.1:{PORT}/ws?token=bad")
+        except aiohttp.WSServerHandshakeError as e:
+            except_ok = e.status == 401
+        assert except_ok, "bad token must be rejected"
+        async with s.ws_connect(f"http://127.0.0.1:{PORT}/ws?token={token}") as ws:
+            got_monitors = got_frame = False
+            deadline = time.monotonic() + 15
+            while not (got_monitors and got_frame) and time.monotonic() < deadline:
+                msg = await ws.receive(timeout=10)
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    data = json.loads(msg.data)
+                    if data["t"] == "monitors":
+                        print("monitors:", [(m["name"], m["width"], m["height"]) for m in data["monitors"]])
+                        got_monitors = len(data["monitors"]) >= 2
+                elif msg.type == aiohttp.WSMsgType.BINARY:
+                    assert msg.data[:2] == b"\xff\xd8", "frame is not a JPEG"
+                    print("frame bytes:", len(msg.data))
+                    got_frame = True
+            assert got_monitors and got_frame
+            await ws.send_str(json.dumps({"t": "move", "x": 0.5, "y": 0.5}))
+            await ws.send_str(json.dumps({"t": "config", "monitor": 0, "quality": 40}))
+            msg = await ws.receive(timeout=10)
+    print("smoke test passed")
+
+
+def main():
+    cmd = sys.argv[1:] or [sys.executable, str(ROOT / "host" / "server.py")]
+    # SMOKE_GUI=1 runs with the window open (closes itself) instead of --headless.
+    mode = ["--gui-test-seconds", "40"] if os.environ.get("SMOKE_GUI") else ["--headless"]
+    proc = subprocess.Popen(cmd + ["--port", str(PORT), "--pin", PIN, "--no-tls", "--no-persist"] + mode)
+    try:
+        asyncio.run(check())
+    finally:
+        proc.terminate()
+    log = Path(os.environ.get("APPDATA", "")) / "RemoteDesktopHost" / "host.log"
+    if os.environ.get("SMOKE_GUI") and log.exists():  # windowed exe logs here instead of stdout
+        text = log.read_text(encoding="utf-8", errors="replace")
+        print(text[-2000:])
+        assert "gui ok" in text, "window did not open"
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BaseException:
+        import traceback
+
+        # ::error:: lines become check-run annotations, readable without the full log
+        print("::error::" + traceback.format_exc().replace("\n", "%0A"))
+        raise

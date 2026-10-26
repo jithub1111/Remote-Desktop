@@ -1,0 +1,106 @@
+:root {
+  --bg: #0f1115;
+  --panel: #191c22;
+  --panel-2: #232731;
+  --text: #e8eaef;
+  --muted: #9aa1ad;
+  --accent: #3d8bfd;
+  --danger: #ff6b6b;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; height: 100%; background: var(--bg); color: var(--text);
+  font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  overscroll-behavior: none; -webkit-user-select: none; user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.hidden { display: none !important; }
+.muted { color: var(--muted); }
+.error { color: var(--danger); min-height: 1.4em; margin: 0; }
+button { font: inherit; color: inherit; cursor: pointer; }
+
+.screen { position: fixed; inset: 0; display: flex; flex-direction: column; }
+
+/* Login */
+#login { align-items: center; justify-content: center; padding: 16px; }
+.card {
+  width: min(360px, 100%); background: var(--panel); border-radius: 16px; padding: 28px 24px;
+  display: flex; flex-direction: column; gap: 12px; text-align: center; align-items: stretch;
+}
+.card img { align-self: center; }
+.card h1 { margin: 0; font-size: 22px; }
+.card p { margin: 0; }
+#pin {
+  font-size: 28px; letter-spacing: 0.3em; text-align: center; padding: 12px; border-radius: 10px;
+  border: 1px solid var(--panel-2); background: var(--bg); color: var(--text);
+}
+.remember { display: flex; gap: 8px; align-items: center; justify-content: center; color: var(--muted); font-size: 14px; }
+.primary { background: var(--accent); border: 0; border-radius: 10px; padding: 12px; font-weight: 600; color: #fff; }
+
+/* Toolbar */
+#toolbar {
+  display: flex; align-items: center; gap: 6px; padding: 6px 8px;
+  padding-top: max(6px, env(safe-area-inset-top));
+  padding-left: max(8px, env(safe-area-inset-left)); padding-right: max(8px, env(safe-area-inset-right));
+  background: var(--panel); border-bottom: 1px solid #000; flex: none; overflow-x: auto;
+}
+.spacer { flex: 1; }
+.tb {
+  min-width: 40px; height: 36px; padding: 0 10px; border-radius: 8px; border: 0;
+  background: var(--panel-2); font-size: 16px; white-space: nowrap;
+}
+.tb.active { background: var(--accent); color: #fff; }
+.seg { display: flex; gap: 2px; background: var(--panel-2); border-radius: 8px; padding: 2px; flex: none; }
+.seg button { border: 0; background: transparent; height: 32px; padding: 0 10px; border-radius: 6px; white-space: nowrap; }
+.seg button.active { background: var(--accent); color: #fff; }
+
+/* Special keys */
+#keysBar {
+  display: flex; gap: 4px; padding: 6px 8px; background: var(--panel); overflow-x: auto; flex: none;
+  border-bottom: 1px solid #000; -webkit-overflow-scrolling: touch;
+}
+#keysBar .mods, #keysBar .fkeys { display: flex; gap: 4px; }
+.key {
+  flex: none; height: 34px; padding: 0 10px; border-radius: 6px; border: 0; background: var(--panel-2);
+  white-space: nowrap; font-size: 14px;
+}
+.key:active { background: #39404f; }
+.key.mod.on { background: var(--accent); color: #fff; }
+.key.mod.locked { background: #1b5fd0; color: #fff; outline: 2px solid #fff; }
+
+/* Stage */
+#stage { position: relative; flex: 1; overflow: hidden; touch-action: none; background: #000; }
+#screen { position: absolute; left: 0; top: 0; transform-origin: 0 0; image-rendering: auto; }
+#cursor {
+  position: absolute; left: 0; top: 0; width: 18px; height: 18px; pointer-events: none;
+  margin: -1px 0 0 -1px;
+  background: no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18'%3E%3Cpath d='M1 1 L1 15 L5 11 L8 17 L10.5 16 L7.5 10 L13 10 Z' fill='white' stroke='black' stroke-width='1.2' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+#status {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  background: rgba(0,0,0,.75); padding: 12px 18px; border-radius: 10px; color: var(--text);
+}
+
+/* Off-screen input that summons the on-screen keyboard */
+#kbdInput {
+  position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0;
+  font-size: 16px; /* prevents iOS zoom-on-focus */
+}
+
+/* Settings */
+dialog {
+  background: var(--panel); color: var(--text); border: 0; border-radius: 14px; padding: 20px;
+  width: min(420px, calc(100vw - 32px));
+}
+dialog::backdrop { background: rgba(0,0,0,.6); }
+dialog h2 { margin: 0 0 12px; font-size: 18px; }
+dialog label { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 10px 0; }
+dialog label.row { justify-content: flex-start; }
+dialog select, dialog input[type=range] { flex: 0 1 200px; min-width: 0; }
+dialog select { background: var(--panel-2); color: var(--text); border: 0; border-radius: 6px; padding: 6px; }
+.help { font-size: 13px; color: var(--muted); margin: 14px 0; }
+.actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.actions button { border: 0; border-radius: 8px; padding: 10px 14px; background: var(--panel-2); }
+.actions .remember { display: flex; gap: 8px; align-items: center; justify-content: center; color: var(--muted); font-size: 14px; }
+.primary { background: var(--accent); }

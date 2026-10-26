@@ -1,0 +1,661 @@
+"""Remote desktop host agent.
+
+Captures each monitor, streams it as JPEG frames over a WebSocket, and injects
+mouse/keyboard input sent by the phone/tablet web client.
+
+Run:  python server.py [--port 8443] [--pin 123456] [--headless] [--no-tls] [--cert cert.pem --key key.pem]
+"""
+import argparse
+import asyncio
+import hashlib
+import hmac
+import io
+import ipaddress
+import json
+import os
+import secrets
+import socket
+import ssl
+import sys
+import threading
+import time
+import zlib
+from pathlib import Path
+
+# Must happen before any capture/input library touches the display, otherwise
+# Windows reports scaled (wrong) coordinates on monitors with 125%/150% scaling.
+if sys.platform == "win32":
+    import ctypes
+
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # per-monitor DPI aware
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+import mss
+from concurrent.futures import ThreadPoolExecutor
+
+from aiohttp import WSMsgType, web
+from PIL import Image
+from pynput import keyboard, mouse
+
+if getattr(sys, "frozen", False):  # PyInstaller bundle
+    CLIENT_DIR = Path(sys._MEIPASS) / "client"
+else:
+    CLIENT_DIR = Path(__file__).resolve().parent.parent / "client"
+
+APP_NAME = "RemoteDesktopHost"
+MAX_LOGIN_FAILURES = 5
+LOCKOUT_SECONDS = 60
+
+# mss 10 renamed the factory; keep older releases working too.
+new_mss = getattr(mss, "MSS", None) or mss.mss
+
+_tls = threading.local()
+
+
+def _close_sct():
+    sct = getattr(_tls, "sct", None)
+    if sct is not None:
+        sct.close()
+        _tls.sct = None
+
+
+mouse_ctl = mouse.Controller()
+kbd_ctl = keyboard.Controller()
+
+BUTTONS = {"left": mouse.Button.left, "right": mouse.Button.right, "middle": mouse.Button.middle}
+
+KEYS = {
+    "enter": keyboard.Key.enter, "backspace": keyboard.Key.backspace, "tab": keyboard.Key.tab,
+    "esc": keyboard.Key.esc, "space": keyboard.Key.space, "delete": keyboard.Key.delete,
+    "up": keyboard.Key.up, "down": keyboard.Key.down, "left": keyboard.Key.left, "right": keyboard.Key.right,
+    "home": keyboard.Key.home, "end": keyboard.Key.end,
+    "pageup": keyboard.Key.page_up, "pagedown": keyboard.Key.page_down,
+    "ctrl": keyboard.Key.ctrl, "alt": keyboard.Key.alt, "shift": keyboard.Key.shift,
+    "win": keyboard.Key.cmd, "capslock": keyboard.Key.caps_lock,
+    **{f"f{i}": getattr(keyboard.Key, f"f{i}") for i in range(1, 13)},
+}
+for _name in ("insert", "print_screen", "menu"):
+    if hasattr(keyboard.Key, _name):
+        KEYS[_name.replace("_", "")] = getattr(keyboard.Key, _name)
+
+
+def data_dir():
+    base = Path(os.environ.get("APPDATA") or Path.home() / ".config") / APP_NAME
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def resolve_key(name):
+    if name in KEYS:
+        return KEYS[name]
+    if len(name) == 1:
+        return keyboard.KeyCode.from_char(name)
+    raise ValueError(f"unknown key {name!r}")
+
+
+def list_monitors():
+    with new_mss() as sct:
+        mons = sct.monitors
+    out = []
+    for i, m in enumerate(mons):
+        out.append({
+            "index": i,
+            "name": "All monitors" if i == 0 else f"Monitor {i}",
+            "left": m["left"], "top": m["top"], "width": m["width"], "height": m["height"],
+        })
+    return out
+
+
+class Auth:
+    """Every connection needs the PIN unless the phone chose "remember this device".
+    Remembered devices are stored as SHA-256 hashes of their tokens; other tokens
+    live only in memory and die when the host restarts."""
+
+    def __init__(self, pin, store_path=None):
+        self.pin = pin
+        self.store_path = store_path
+        self.devices = {}
+        self.sessions = set()
+        self.failures = 0
+        self.locked_until = 0.0
+        self.lock = threading.Lock()
+        if store_path and Path(store_path).exists():
+            try:
+                self.devices = json.loads(Path(store_path).read_text())
+            except Exception as e:
+                print(f"could not read paired devices: {e}")
+
+    @staticmethod
+    def _hash(token):
+        return hashlib.sha256(token.encode()).hexdigest()
+
+    def _save(self):
+        if self.store_path:
+            Path(self.store_path).write_text(json.dumps(self.devices, indent=1))
+
+    def login(self, pin, device_name="", remember=False):
+        now = time.monotonic()
+        with self.lock:
+            if now < self.locked_until:
+                return None, int(self.locked_until - now) + 1
+            if hmac.compare_digest(str(pin).encode(), self.pin.encode()):
+                self.failures = 0
+                token = secrets.token_urlsafe(32)
+                h = self._hash(token)
+                if remember:
+                    self.devices[h] = {"name": str(device_name)[:80], "paired": int(time.time())}
+                    self._save()
+                else:
+                    self.sessions.add(h)
+                return token, 0
+            self.failures += 1
+            if self.failures >= MAX_LOGIN_FAILURES:
+                self.failures = 0
+                self.locked_until = now + LOCKOUT_SECONDS
+            return None, 0
+
+    def check(self, token):
+        if not token:
+            return False
+        h = self._hash(token)
+        return h in self.sessions or h in self.devices
+
+    def set_pin(self, pin):
+        with self.lock:
+            self.pin = pin
+
+    def forget_all(self):
+        with self.lock:
+            self.devices = {}
+            self.sessions = set()
+            self._save()
+
+
+class Status:
+    """Connected clients, read by the GUI."""
+
+    def __init__(self):
+        self.clients = []
+
+
+class Session:
+    """One connected client: its view settings and the frame loop."""
+
+    def __init__(self, ws):
+        self.ws = ws
+        self.monitor = 1
+        self.fps = 20
+        self.quality = 60
+        self.max_width = 1920
+        self.follow = False  # switch monitor automatically when the cursor leaves it
+        self.force = True
+        self.mons = list_monitors()
+
+    def mon(self):
+        idx = self.monitor if self.monitor < len(self.mons) else 0
+        return self.mons[idx]
+
+    def to_abs(self, nx, ny):
+        m = self.mon()
+        x = m["left"] + min(max(nx, 0.0), 1.0) * (m["width"] - 1)
+        y = m["top"] + min(max(ny, 0.0), 1.0) * (m["height"] - 1)
+        return int(round(x)), int(round(y))
+
+    def cursor_norm(self):
+        x, y = mouse_ctl.position
+        m = self.mon()
+        return (x - m["left"]) / max(m["width"] - 1, 1), (y - m["top"]) / max(m["height"] - 1, 1), x, y
+
+    def monitor_at(self, x, y):
+        for m in self.mons[1:]:
+            if m["left"] <= x < m["left"] + m["width"] and m["top"] <= y < m["top"] + m["height"]:
+                return m["index"]
+        return None
+
+    async def send_json(self, obj):
+        await self.ws.send_str(json.dumps(obj))
+
+    async def hello(self):
+        await self.send_json({"t": "monitors", "monitors": self.mons, "current": self.monitor})
+
+    def grab(self, last_crc):
+        # mss keeps OS handles that are bound to the thread that created them, so each
+        # session gets one dedicated capture thread that owns its mss instance.
+        sct = getattr(_tls, "sct", None)
+        if sct is None:
+            sct = _tls.sct = new_mss()
+        m = self.mon()
+        shot = sct.grab({"left": m["left"], "top": m["top"], "width": m["width"], "height": m["height"]})
+        crc = zlib.crc32(shot.bgra)
+        if crc == last_crc and not self.force:
+            return None, crc
+        img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        if img.width > self.max_width:
+            h = round(img.height * self.max_width / img.width)
+            img = img.resize((self.max_width, h), Image.BILINEAR)
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=self.quality, optimize=False)
+        return buf.getvalue(), crc
+
+    async def frame_loop(self):
+        loop = asyncio.get_running_loop()
+        last_crc = None
+        last_cursor = None
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capture")
+        try:
+            while not self.ws.closed:
+                start = time.monotonic()
+                nx, ny, ax, ay = self.cursor_norm()
+                if self.follow and self.monitor != 0 and not (0 <= nx <= 1 and 0 <= ny <= 1):
+                    idx = self.monitor_at(ax, ay)
+                    if idx:
+                        self.monitor = idx
+                        self.force = True
+                        await self.send_json({"t": "switched", "current": idx})
+                        nx, ny, ax, ay = self.cursor_norm()
+                cur = (round(nx, 4), round(ny, 4))
+                if cur != last_cursor:
+                    last_cursor = cur
+                    await self.send_json({"t": "cursor", "x": cur[0], "y": cur[1]})
+                try:
+                    data, last_crc = await loop.run_in_executor(pool, self.grab, last_crc)
+                except Exception as e:  # e.g. secure desktop / UAC prompt is up
+                    print(f"capture failed: {e}")
+                    data = None
+                    await asyncio.sleep(0.5)
+                if data is not None:
+                    self.force = False
+                    await self.ws.send_bytes(data)
+                elapsed = time.monotonic() - start
+                await asyncio.sleep(max(0.0, 1.0 / self.fps - elapsed))
+        finally:
+            pool.submit(_close_sct)
+            pool.shutdown(wait=False)
+
+    def handle_input(self, msg):
+        t = msg.get("t")
+        if t == "move":
+            mouse_ctl.position = self.to_abs(msg["x"], msg["y"])
+        elif t == "rel":
+            mouse_ctl.move(int(msg["dx"]), int(msg["dy"]))
+        elif t == "down":
+            if "x" in msg:
+                mouse_ctl.position = self.to_abs(msg["x"], msg["y"])
+            mouse_ctl.press(BUTTONS[msg.get("b", "left")])
+        elif t == "up":
+            if "x" in msg:
+                mouse_ctl.position = self.to_abs(msg["x"], msg["y"])
+            mouse_ctl.release(BUTTONS[msg.get("b", "left")])
+        elif t == "click":
+            if "x" in msg:
+                mouse_ctl.position = self.to_abs(msg["x"], msg["y"])
+            mouse_ctl.click(BUTTONS[msg.get("b", "left")], int(msg.get("n", 1)))
+        elif t == "scroll":
+            mouse_ctl.scroll(int(msg.get("dx", 0)), int(msg.get("dy", 0)))
+        elif t == "text":
+            kbd_ctl.type(str(msg["text"])[:2000])
+        elif t == "key":
+            k = resolve_key(msg["key"])
+            kbd_ctl.press(k)
+            kbd_ctl.release(k)
+        elif t == "combo":
+            keys = [resolve_key(k) for k in msg["keys"]]
+            for k in keys:
+                kbd_ctl.press(k)
+            for k in reversed(keys):
+                kbd_ctl.release(k)
+        elif t == "config":
+            if "monitor" in msg:
+                self.mons = list_monitors()
+                self.monitor = max(0, min(int(msg["monitor"]), len(self.mons) - 1))
+            if "fps" in msg:
+                self.fps = max(1, min(int(msg["fps"]), 60))
+            if "quality" in msg:
+                self.quality = max(10, min(int(msg["quality"]), 95))
+            if "maxWidth" in msg:
+                self.max_width = max(320, min(int(msg["maxWidth"]), 7680))
+            if "follow" in msg:
+                self.follow = bool(msg["follow"])
+            self.force = True
+            return True
+        elif t == "refresh":
+            self.force = True
+        return False
+
+
+def make_app(auth, status=None):
+    status = status or Status()
+    async def index(request):
+        return web.FileResponse(CLIENT_DIR / "index.html")
+
+    async def login(request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        token, wait = auth.login(body.get("pin", ""), body.get("device", ""), bool(body.get("remember")))
+        if token:
+            return web.json_response({"token": token})
+        if wait:
+            return web.json_response({"error": f"Too many attempts. Try again in {wait}s."}, status=429)
+        return web.json_response({"error": "Wrong PIN"}, status=401)
+
+    async def ping(request):
+        return web.json_response({"ok": True})
+
+    async def ws_handler(request):
+        if not auth.check(request.query.get("token", "")):
+            raise web.HTTPUnauthorized()
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=64 * 1024)
+        await ws.prepare(request)
+        sess = Session(ws)
+        await sess.hello()
+        peer = request.remote
+        print(f"client connected: {peer}")
+        status.clients.append(peer)
+        frames = asyncio.create_task(sess.frame_loop())
+        try:
+            async for m in ws:
+                if m.type != WSMsgType.TEXT:
+                    continue
+                try:
+                    msg = json.loads(m.data)
+                    if sess.handle_input(msg) and "monitor" in msg:
+                        await sess.hello()
+                except Exception as e:
+                    print(f"bad input {m.data[:200]!r}: {e}")
+        finally:
+            frames.cancel()
+            status.clients.remove(peer)
+            print(f"client disconnected: {peer}")
+        return ws
+
+    @web.middleware
+    async def no_cache(request, handler):
+        resp = await handler(request)
+        if isinstance(resp, web.StreamResponse) and not isinstance(resp, web.WebSocketResponse):
+            resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+    app = web.Application(middlewares=[no_cache])
+    app.router.add_get("/", index)
+    app.router.add_post("/api/login", login)
+    app.router.add_get("/api/ping", ping)
+    app.router.add_get("/ws", ws_handler)
+    app.router.add_static("/", CLIENT_DIR)
+    return app
+
+
+def ensure_self_signed_cert():
+    """Create (once) a self-signed certificate so the phone gets a secure context
+    (needed for keep-screen-awake and full-screen install)."""
+    base = data_dir()
+    cert, key = base / "cert.pem", base / "key.pem"
+    if cert.exists() and key.exists():
+        return str(cert), str(key)
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    pk = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Remote Desktop Host")])
+    alt = [x509.DNSName(socket.gethostname()), x509.DNSName("localhost")]
+    alt += [x509.IPAddress(ipaddress.ip_address(ip)) for ip in local_ips() + ["127.0.0.1"]]
+    now = datetime.datetime.now(datetime.timezone.utc)
+    crt = (
+        x509.CertificateBuilder()
+        .subject_name(name).issuer_name(name).public_key(pk.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=3650))
+        .add_extension(x509.SubjectAlternativeName(alt), critical=False)
+        .sign(pk, hashes.SHA256())
+    )
+    key.write_bytes(pk.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                     serialization.NoEncryption()))
+    cert.write_bytes(crt.public_bytes(serialization.Encoding.PEM))
+    return str(cert), str(key)
+
+
+TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def tailscale_exe():
+    import shutil
+
+    exe = shutil.which("tailscale")
+    if not exe and sys.platform == "win32":
+        cand = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tailscale" / "tailscale.exe"
+        exe = str(cand) if cand.exists() else None
+    return exe
+
+
+def run_tailscale(*args, timeout=10):
+    import subprocess
+
+    exe = tailscale_exe()
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return r if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def tailscale_ips():
+    """IPv4 addresses Tailscale gave this PC (empty if not installed or not signed in)."""
+    r = run_tailscale("ip", "-4", timeout=5)
+    return [ip.strip() for ip in r.stdout.split() if ip.strip()] if r else []
+
+
+def tailscale_cert():
+    """Get a real HTTPS certificate for this PC's Tailscale name (pc.tailnet.ts.net).
+    Works once "HTTPS Certificates" is enabled in the Tailscale admin console.
+    Returns (hostname, cert_path, key_path) or None."""
+    r = run_tailscale("status", "--json", timeout=5)
+    if not r:
+        return None
+    try:
+        name = json.loads(r.stdout)["Self"]["DNSName"].rstrip(".")
+    except Exception:
+        return None
+    if not name:
+        return None
+    cert, key = data_dir() / "tailscale-cert.pem", data_dir() / "tailscale-key.pem"
+    if not run_tailscale("cert", "--cert-file", str(cert), "--key-file", str(key), name, timeout=60):
+        print("Tailscale HTTPS certificate not available (enable HTTPS Certificates in the Tailscale admin console)")
+        return None
+    return name, str(cert), str(key)
+
+
+def local_ips():
+    primary, ips = None, set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        primary = s.getsockname()[0]
+        s.close()
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(info[4][0])
+    except Exception:
+        pass
+    ips.update(tailscale_ips())
+    ips = {ip for ip in ips if not ip.startswith(("127.", "169.254."))}
+    if primary:
+        ips.discard(primary)
+    # Default-route (usually Wi-Fi/Ethernet) address first.
+    return ([primary] if primary else []) + sorted(ips) or ["127.0.0.1"]
+
+
+def is_tailscale(ip):
+    try:
+        return ipaddress.ip_address(ip) in TAILSCALE_NET
+    except ValueError:
+        return False
+
+
+def load_settings():
+    try:
+        return json.loads((data_dir() / "settings.json").read_text())
+    except Exception:
+        return {}
+
+
+def save_settings(settings):
+    (data_dir() / "settings.json").write_text(json.dumps(settings, indent=1))
+
+
+def valid_pin(pin):
+    return pin.isdigit() and 4 <= len(pin) <= 10
+
+
+class Host:
+    """Everything the GUI or console needs to show: addresses, PIN, status."""
+
+    def __init__(self, args):
+        if not args.no_tls and not (args.cert and args.key):
+            args.cert, args.key = ensure_self_signed_cert()
+        self.args = args
+        self.settings = {} if args.no_persist else load_settings()
+        if args.pin:
+            self.pin = args.pin
+        else:
+            self.pin = self.settings.get("pin") or f"{secrets.randbelow(10**6):06d}"
+            if not args.no_persist and self.settings.get("pin") != self.pin:
+                self.settings["pin"] = self.pin
+                save_settings(self.settings)
+        self.ssl_ctx = None
+        self.ts_name = None
+        if args.cert and args.key:
+            self.ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            self.ssl_ctx.load_cert_chain(args.cert, args.key)
+            ts = None if args.no_persist else tailscale_cert()
+            if ts:
+                # Serve the trusted Tailscale certificate to clients that connect by that name.
+                self.ts_name, ts_cert, ts_key = ts
+                ts_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+                ts_ctx.load_cert_chain(ts_cert, ts_key)
+
+                def pick(sock, server_name, _ctx):
+                    if server_name and server_name.lower() == self.ts_name.lower():
+                        sock.context = ts_ctx
+
+                self.ssl_ctx.sni_callback = pick
+        self.scheme = "https" if self.ssl_ctx else "http"
+        self.auth = Auth(self.pin, None if args.no_persist else data_dir() / "devices.json")
+        self.status = Status()
+
+    def change_pin(self, pin):
+        if not valid_pin(pin):
+            raise ValueError("The PIN must be 4 to 10 digits.")
+        self.pin = pin
+        self.auth.set_pin(pin)
+        if not self.args.no_persist:
+            self.settings["pin"] = pin
+            save_settings(self.settings)
+
+    def addresses(self):
+        """[(label, url)]: home network first, then Tailscale ("away from home")."""
+        home, away = [], []
+        for ip in local_ips():
+            url = f"{self.scheme}://{ip}:{self.args.port}"
+            (away if is_tailscale(ip) else home).append(url)
+        if self.ts_name:
+            # Trusted certificate, and the name works at home too while Tailscale is on.
+            away = [f"https://{self.ts_name}:{self.args.port}"]
+        out = [("At home (same Wi-Fi)", u) for u in home]
+        out += [("Away from home (Tailscale)", u) for u in away]
+        return out
+
+    def urls(self):
+        return [u for _, u in self.addresses()]
+
+
+    def app(self):
+        return make_app(self.auth, self.status)
+
+    def print_banner(self):
+        print("=" * 52)
+        print(" Remote Desktop host is running")
+        for m in list_monitors()[1:]:
+            print(f"  {m['name']}: {m['width']}x{m['height']} at ({m['left']},{m['top']})")
+        print(" Open on your phone/tablet:")
+        for label, u in self.addresses():
+            print(f"   {u}   ({label})")
+        print(f" PIN: {self.pin}")
+        print("=" * 52)
+
+    def run_forever(self):
+        web.run_app(self.app(), host=self.args.host, port=self.args.port, ssl_context=self.ssl_ctx, print=None)
+
+    def start_in_thread(self):
+        """Run the server on a background thread (used by the GUI)."""
+        ready = threading.Event()
+        errors = []
+
+        def run():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            runner = web.AppRunner(self.app())
+            try:
+                loop.run_until_complete(runner.setup())
+                site = web.TCPSite(runner, self.args.host, self.args.port, ssl_context=self.ssl_ctx)
+                loop.run_until_complete(site.start())
+            except Exception as e:
+                errors.append(e)
+                ready.set()
+                return
+            ready.set()
+            loop.run_forever()
+
+        threading.Thread(target=run, daemon=True, name="server").start()
+        ready.wait()
+        if errors:
+            raise errors[0]
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="Remote desktop host agent")
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=8443)
+    p.add_argument("--pin", default=os.environ.get("RD_PIN"), help="PIN (default: the saved one, random on first run)")
+    p.add_argument("--cert", help="TLS certificate (PEM)")
+    p.add_argument("--key", help="TLS private key (PEM)")
+    p.add_argument("--no-tls", action="store_true", help="serve plain HTTP instead of HTTPS")
+    p.add_argument("--headless", action="store_true", help="no window; print the address and PIN to the console")
+    p.add_argument("--minimized", action="store_true", help="start with the window minimized")
+    p.add_argument("--no-persist", action="store_true", help="don't read or save the PIN, devices or Tailscale cert")
+    p.add_argument("--gui-test-seconds", type=float, default=0, help=argparse.SUPPRESS)
+    return p.parse_args(argv)
+
+
+def main():
+    if sys.stdout is None:  # windowed .exe has no console; keep a log instead
+        log = open(data_dir() / "host.log", "a", buffering=1, encoding="utf-8")
+        sys.stdout = sys.stderr = log
+    args = parse_args()
+    host = Host(args)
+    if args.headless:
+        host.print_banner()
+        host.run_forever()
+        return
+    import gui  # tkinter window with the QR code
+
+    gui.run(host)
+
+
+if __name__ == "__main__":
+    main()

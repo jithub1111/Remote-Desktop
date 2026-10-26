@@ -1,0 +1,588 @@
+"use strict";
+
+// ---------- Storage helpers (storage can be unavailable in private mode) ----------
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  del(k) { try { localStorage.removeItem(k); } catch {} },
+};
+
+const $ = (id) => document.getElementById(id);
+const stage = $("stage"), canvas = $("screen"), ctx = canvas.getContext("2d");
+const cursorEl = $("cursor"), statusEl = $("status");
+
+const settings = Object.assign(
+  { quality: 60, fps: 20, res: "auto", speed: 1, follow: false, mode: "touch" },
+  store.get("settings", {})
+);
+
+let token = store.get("token", null);
+let ws = null, wsOpened = false, reconnectDelay = 500, reconnectTimer = null;
+let monitors = [], currentMonitor = 1;
+let cursor = { x: 0.5, y: 0.5 };
+// view transform: screen pixel = offset + framePixel * scale
+const view = { zoom: 1, tx: 0, ty: 0, fit: 1 };
+const mods = new Set();      // one-shot modifiers
+const lockedMods = new Set(); // double-tapped modifiers stay on
+
+// ---------- Login ----------
+function deviceName() {
+  const ua = navigator.userAgent;
+  if (/iPad|Macintosh/.test(ua) && navigator.maxTouchPoints > 1) return "iPad";
+  if (/iPhone/.test(ua)) return "iPhone";
+  const android = ua.match(/Android[^;]*;\s*([^;)]+)/);
+  if (android) return android[1].trim();
+  if (/Windows/.test(ua)) return "Windows PC";
+  if (/Mac/.test(ua)) return "Mac";
+  return "Browser";
+}
+
+async function login(pin, remember) {
+  $("loginError").textContent = "";
+  try {
+    const r = await fetch("api/login", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pin, device: deviceName(), remember }),
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || "Login failed");
+    token = j.token;
+    // Without "remember", the token lives only in memory: reopening the app asks for the PIN again.
+    if (remember) store.set("token", token); else store.del("token");
+    store.set("remember", remember);
+    showRemote();
+  } catch (err) {
+    showLogin(err.message);
+  }
+}
+
+$("loginForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  login($("pin").value.trim(), $("remember").checked);
+});
+
+function showLogin(msg) {
+  closeWs();
+  $("remote").classList.add("hidden");
+  $("login").classList.remove("hidden");
+  $("loginError").textContent = msg || "";
+  $("pin").value = "";
+  $("pin").focus();
+}
+
+function showRemote() {
+  $("login").classList.add("hidden");
+  $("remote").classList.remove("hidden");
+  connect();
+  requestWakeLock();
+}
+
+// ---------- Connection ----------
+function setStatus(text) {
+  statusEl.textContent = text || "";
+  statusEl.classList.toggle("hidden", !text);
+}
+
+function closeWs() {
+  clearTimeout(reconnectTimer);
+  if (ws) { ws.onclose = null; ws.close(); ws = null; }
+}
+
+function connect() {
+  closeWs();
+  setStatus("Connecting…");
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(token)}`);
+  ws.binaryType = "blob";
+  wsOpened = false;
+  ws.onopen = () => {
+    wsOpened = true;
+    reconnectDelay = 500;
+    setStatus("");
+    sendConfig();
+  };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === "string") onJson(JSON.parse(ev.data));
+    else onFrame(ev.data);
+  };
+  ws.onclose = () => {
+    if (!wsOpened) {
+      // Never opened: the token is probably stale (host restarted). Check before retrying.
+      fetch("api/ping", { cache: "no-store" })
+        .then(() => { store.del("token"); showLogin("Please enter your PIN to reconnect."); })
+        .catch(() => scheduleReconnect());
+      return;
+    }
+    scheduleReconnect();
+  };
+}
+
+function scheduleReconnect() {
+  setStatus("Connection lost. Reconnecting…");
+  reconnectTimer = setTimeout(connect, reconnectDelay);
+  reconnectDelay = Math.min(reconnectDelay * 2, 8000);
+}
+
+function send(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+function maxWidth() {
+  if (settings.res !== "auto") return +settings.res;
+  const dpr = window.devicePixelRatio || 1;
+  return Math.min(2560, Math.round(Math.max(screen.width, screen.height) * dpr));
+}
+
+function sendConfig(extra) {
+  send(Object.assign({
+    t: "config", quality: +settings.quality, fps: +settings.fps,
+    maxWidth: maxWidth(), follow: settings.follow, monitor: currentMonitor,
+  }, extra || {}));
+}
+
+function onJson(msg) {
+  if (msg.t === "monitors") {
+    monitors = msg.monitors;
+    currentMonitor = msg.current;
+    renderMonitors();
+  } else if (msg.t === "switched") {
+    currentMonitor = msg.current;
+    renderMonitors();
+  } else if (msg.t === "cursor") {
+    cursor = { x: msg.x, y: msg.y };
+    placeCursor();
+    if (settings.mode === "trackpad") keepCursorVisible();
+  }
+}
+
+// ---------- Frames ----------
+let decoding = false, pendingBlob = null;
+async function onFrame(blob) {
+  if (decoding) { pendingBlob = blob; return; }
+  decoding = true;
+  try {
+    const bmp = await createImageBitmap(blob);
+    const resized = canvas.width !== bmp.width || canvas.height !== bmp.height;
+    if (resized) { canvas.width = bmp.width; canvas.height = bmp.height; }
+    ctx.drawImage(bmp, 0, 0);
+    bmp.close && bmp.close();
+    if (resized) resetView();
+  } catch (e) {
+    console.warn("frame decode failed", e);
+  }
+  decoding = false;
+  if (pendingBlob) { const b = pendingBlob; pendingBlob = null; onFrame(b); }
+}
+
+// ---------- View (fit / zoom / pan) ----------
+function resetView() {
+  const r = stage.getBoundingClientRect();
+  if (!canvas.width) return;
+  view.fit = Math.min(r.width / canvas.width, r.height / canvas.height);
+  view.zoom = 1;
+  view.tx = (r.width - canvas.width * view.fit) / 2;
+  view.ty = (r.height - canvas.height * view.fit) / 2;
+  applyView();
+}
+
+function scale() { return view.fit * view.zoom; }
+
+function clampView() {
+  const r = stage.getBoundingClientRect();
+  const w = canvas.width * scale(), h = canvas.height * scale();
+  view.tx = w <= r.width ? (r.width - w) / 2 : Math.min(0, Math.max(r.width - w, view.tx));
+  view.ty = h <= r.height ? (r.height - h) / 2 : Math.min(0, Math.max(r.height - h, view.ty));
+}
+
+function applyView() {
+  clampView();
+  canvas.style.transform = `translate(${view.tx}px, ${view.ty}px) scale(${scale()})`;
+  placeCursor();
+}
+
+function placeCursor() {
+  const s = scale();
+  const x = view.tx + cursor.x * canvas.width * s;
+  const y = view.ty + cursor.y * canvas.height * s;
+  const inside = cursor.x >= 0 && cursor.x <= 1 && cursor.y >= 0 && cursor.y <= 1;
+  cursorEl.style.display = inside ? "" : "none";
+  cursorEl.style.transform = `translate(${x}px, ${y}px)`;
+}
+
+function zoomAt(px, py, factor) {
+  const old = scale();
+  view.zoom = Math.min(8, Math.max(1, view.zoom * factor));
+  const s = scale();
+  view.tx = px - (px - view.tx) * (s / old);
+  view.ty = py - (py - view.ty) * (s / old);
+  applyView();
+}
+
+function keepCursorVisible() {
+  if (view.zoom <= 1) return;
+  const r = stage.getBoundingClientRect(), s = scale(), m = 40;
+  const x = view.tx + cursor.x * canvas.width * s, y = view.ty + cursor.y * canvas.height * s;
+  if (x < m) view.tx += m - x; else if (x > r.width - m) view.tx -= x - (r.width - m);
+  if (y < m) view.ty += m - y; else if (y > r.height - m) view.ty -= y - (r.height - m);
+  applyView();
+}
+
+// stage-local point -> normalized host coordinates in the current monitor
+function toNorm(px, py) {
+  const s = scale();
+  return {
+    x: Math.min(1, Math.max(0, (px - view.tx) / (canvas.width * s))),
+    y: Math.min(1, Math.max(0, (py - view.ty) / (canvas.height * s))),
+  };
+}
+
+function local(e) {
+  const r = stage.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top };
+}
+
+// ---------- Monitors ----------
+function renderMonitors() {
+  const box = $("monitors");
+  box.innerHTML = "";
+  const list = monitors.length > 2 ? [...monitors.slice(1), monitors[0]] : monitors.slice(1);
+  for (const m of list) {
+    const b = document.createElement("button");
+    b.textContent = m.index === 0 ? "All" : String(m.index);
+    b.title = `${m.name} (${m.width}×${m.height})`;
+    b.setAttribute("role", "tab");
+    b.classList.toggle("active", m.index === currentMonitor);
+    b.onclick = () => { currentMonitor = m.index; sendConfig({ monitor: m.index }); renderMonitors(); };
+    box.appendChild(b);
+  }
+}
+
+// ---------- Input: mouse (desktop browsers) ----------
+let lastMove = 0;
+function throttledMove(p) {
+  const now = performance.now();
+  if (now - lastMove < 16) return;
+  lastMove = now;
+  send(Object.assign({ t: "move" }, toNorm(p.x, p.y)));
+}
+
+const MOUSE_BUTTONS = ["left", "middle", "right"];
+
+stage.addEventListener("contextmenu", (e) => e.preventDefault());
+stage.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  if (e.ctrlKey) { const p = local(e); zoomAt(p.x, p.y, e.deltaY < 0 ? 1.1 : 1 / 1.1); return; }
+  wheelAcc += e.deltaY;
+  const notches = Math.trunc(wheelAcc / 100);
+  if (notches) { wheelAcc -= notches * 100; send({ t: "scroll", dy: -notches }); }
+}, { passive: false });
+let wheelAcc = 0;
+
+// ---------- Input: touch gestures ----------
+const TAP_MS = 250, TAP_SLOP = 10, LONG_PRESS_MS = 550;
+const pointers = new Map(); // id -> {x, y, sx, sy}
+let gesture = null;
+let pendingTap = null; // trackpad: delayed single-click so tap-then-drag can become a drag
+let lastTapUp = 0;
+let rel = { x: 0, y: 0 };
+
+function hostPxPerScreenPx() {
+  const m = monitors[currentMonitor];
+  if (!m || !canvas.width) return 1;
+  return m.width / (canvas.width * scale());
+}
+
+stage.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  stage.setPointerCapture(e.pointerId);
+  const p = local(e);
+
+  if (e.pointerType === "mouse") {
+    send(Object.assign({ t: "down", b: MOUSE_BUTTONS[e.button] || "left" }, toNorm(p.x, p.y)));
+    return;
+  }
+
+  pointers.set(e.pointerId, { x: p.x, y: p.y, sx: p.x, sy: p.y });
+  if (pointers.size === 1) {
+    const now = performance.now();
+    const secondTap = settings.mode === "trackpad" && now - lastTapUp < TAP_MS;
+    if (secondTap && pendingTap) { clearTimeout(pendingTap); pendingTap = null; }
+    gesture = { kind: "one", start: now, moved: false, dragging: false, secondTap, x: p.x, y: p.y };
+    if (settings.mode === "touch") {
+      gesture.longPress = setTimeout(() => {
+        if (!gesture || gesture.moved || gesture.kind !== "one") return;
+        gesture.kind = "done";
+        send(Object.assign({ t: "click", b: "right" }, toNorm(p.x, p.y)));
+        navigator.vibrate && navigator.vibrate(15);
+      }, LONG_PRESS_MS);
+    }
+  } else if (pointers.size === 2) {
+    endOneFinger(true);
+    const [a, b] = [...pointers.values()];
+    gesture = {
+      kind: "two", start: performance.now(), mode: null,
+      dist: Math.hypot(a.x - b.x, a.y - b.y), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2, scrollAcc: 0,
+      startCx: (a.x + b.x) / 2, startCy: (a.y + b.y) / 2,
+    };
+  }
+});
+
+stage.addEventListener("pointermove", (e) => {
+  const p = local(e);
+  if (e.pointerType === "mouse") { throttledMove(p); return; }
+  const pt = pointers.get(e.pointerId);
+  if (!pt || !gesture) return;
+  const dx = p.x - pt.x, dy = p.y - pt.y;
+  pt.x = p.x; pt.y = p.y;
+
+  if (gesture.kind === "one") {
+    if (!gesture.moved && Math.hypot(p.x - pt.sx, p.y - pt.sy) > TAP_SLOP) {
+      gesture.moved = true;
+      clearTimeout(gesture.longPress);
+      if (settings.mode === "touch") {
+        gesture.dragging = true;
+        send(Object.assign({ t: "down", b: "left" }, toNorm(pt.sx, pt.sy)));
+      } else if (gesture.secondTap) {
+        gesture.dragging = true;
+        send({ t: "down", b: "left" });
+      }
+    }
+    if (!gesture.moved) return;
+    if (settings.mode === "touch") {
+      throttledMove(p);
+    } else {
+      const k = hostPxPerScreenPx() * settings.speed;
+      const v = Math.hypot(dx, dy);
+      const accel = 1 + Math.min(v / 20, 1.5); // faster swipes travel further
+      rel.x += dx * k * accel; rel.y += dy * k * accel;
+      const ix = Math.trunc(rel.x), iy = Math.trunc(rel.y);
+      if (ix || iy) { rel.x -= ix; rel.y -= iy; send({ t: "rel", dx: ix, dy: iy }); }
+    }
+  } else if (gesture.kind === "two" && pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    const dist = Math.hypot(a.x - b.x, a.y - b.y);
+    const cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
+    if (!gesture.mode) {
+      if (Math.abs(dist - gesture.dist) > 24) gesture.mode = "pinch";
+      else if (Math.hypot(cx - gesture.startCx, cy - gesture.startCy) > 12) gesture.mode = "scroll";
+    }
+    if (gesture.mode === "pinch") {
+      view.tx += cx - gesture.cx; view.ty += cy - gesture.cy;
+      zoomAt(cx, cy, dist / gesture.dist);
+      gesture.dist = dist;
+    } else if (gesture.mode === "scroll") {
+      gesture.scrollAcc += cy - gesture.cy;
+      const notches = Math.trunc(gesture.scrollAcc / 30);
+      if (notches) { gesture.scrollAcc -= notches * 30; send({ t: "scroll", dy: notches }); }
+    }
+    gesture.cx = cx; gesture.cy = cy;
+  }
+});
+
+function endOneFinger(cancel) {
+  if (!gesture || gesture.kind !== "one") return;
+  clearTimeout(gesture.longPress);
+  if (gesture.dragging) send({ t: "up", b: "left" });
+  if (cancel) gesture.kind = "done";
+}
+
+function onPointerEnd(e) {
+  const p = local(e);
+  if (e.pointerType === "mouse") {
+    send(Object.assign({ t: "up", b: MOUSE_BUTTONS[e.button] || "left" }, toNorm(p.x, p.y)));
+    return;
+  }
+  if (!pointers.has(e.pointerId)) return;
+  pointers.delete(e.pointerId);
+  if (!gesture) return;
+  const dur = performance.now() - gesture.start;
+
+  if (gesture.kind === "one") {
+    endOneFinger(false);
+    const isTap = !gesture.moved && dur < LONG_PRESS_MS && e.type === "pointerup";
+    if (isTap) {
+      if (settings.mode === "touch") {
+        send(Object.assign({ t: "click", b: "left" }, toNorm(gesture.x, gesture.y)));
+      } else if (gesture.secondTap) {
+        send({ t: "click", b: "left", n: 2 });
+      } else {
+        lastTapUp = performance.now();
+        pendingTap = setTimeout(() => { pendingTap = null; send({ t: "click", b: "left" }); }, TAP_MS);
+      }
+    }
+    gesture = null;
+  } else if (gesture.kind === "two") {
+    if (!gesture.mode && dur < 350 && pointers.size === 1) {
+      const target = settings.mode === "touch" ? toNorm(gesture.startCx, gesture.startCy) : {};
+      send(Object.assign({ t: "click", b: "right" }, target));
+      gesture.mode = "tapped";
+    }
+    if (pointers.size === 0) gesture = null;
+  } else if (pointers.size === 0) {
+    gesture = null;
+  }
+}
+stage.addEventListener("pointerup", onPointerEnd);
+stage.addEventListener("pointercancel", onPointerEnd);
+
+// ---------- Keyboard ----------
+const kbd = $("kbdInput");
+const SENTINEL = " "; // keeps a char in the field so Backspace always fires an input event
+function resetKbd() { kbd.value = SENTINEL; kbd.setSelectionRange(1, 1); }
+
+$("kbdBtn").onclick = () => {
+  if (document.activeElement === kbd) { kbd.blur(); return; }
+  resetKbd();
+  kbd.focus();
+};
+kbd.addEventListener("focus", () => $("kbdBtn").classList.add("active"));
+kbd.addEventListener("blur", () => $("kbdBtn").classList.remove("active"));
+
+function activeMods() { return [...new Set([...lockedMods, ...mods])]; }
+function clearOneShotMods() { mods.clear(); renderMods(); }
+
+function sendKey(key) {
+  const m = activeMods();
+  if (m.length) send({ t: "combo", keys: [...m, key] });
+  else send({ t: "key", key });
+  clearOneShotMods();
+}
+
+function sendText(text) {
+  if (!text) return;
+  const m = activeMods();
+  if (m.length && text.length === 1) { send({ t: "combo", keys: [...m, text.toLowerCase()] }); clearOneShotMods(); return; }
+  send({ t: "text", text });
+}
+
+let composing = false;
+kbd.addEventListener("compositionstart", () => { composing = true; });
+kbd.addEventListener("compositionend", (e) => { composing = false; sendText(e.data); resetKbd(); });
+kbd.addEventListener("input", (e) => {
+  if (composing) return;
+  const type = e.inputType || "";
+  if (type === "deleteContentBackward") sendKey("backspace");
+  else if (type === "insertLineBreak" || type === "insertParagraph") sendKey("enter");
+  else if (type.startsWith("insert")) sendText(e.data ?? kbd.value.slice(1));
+  resetKbd();
+});
+const KEY_MAP = {
+  Enter: "enter", Backspace: "backspace", Tab: "tab", Escape: "esc", Delete: "delete",
+  ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right",
+  Home: "home", End: "end", PageUp: "pageup", PageDown: "pagedown",
+};
+kbd.addEventListener("keydown", (e) => {
+  const k = KEY_MAP[e.key];
+  if (k && !e.isComposing) { e.preventDefault(); sendKey(k); }
+});
+
+// Physical keyboard when the page itself has focus (laptop / iPad keyboard)
+document.addEventListener("keydown", (e) => {
+  if ($("remote").classList.contains("hidden") || e.target === kbd || $("settings").open) return;
+  const named = KEY_MAP[e.key] || (/^F\d{1,2}$/.test(e.key) ? e.key.toLowerCase() : null);
+  const m = [];
+  if (e.ctrlKey) m.push("ctrl");
+  if (e.altKey) m.push("alt");
+  if (e.metaKey) m.push("win");
+  if (named) {
+    if (e.shiftKey) m.push("shift");
+    e.preventDefault();
+    send(m.length ? { t: "combo", keys: [...m, named] } : { t: "key", key: named });
+  } else if (e.key.length === 1) {
+    e.preventDefault();
+    send(m.length ? { t: "combo", keys: [...m, e.key.toLowerCase()] } : { t: "text", text: e.key });
+  }
+});
+
+// ---------- Special keys bar ----------
+const fkeys = document.querySelector("#keysBar .fkeys");
+for (let i = 1; i <= 12; i++) {
+  const b = document.createElement("button");
+  b.className = "key"; b.dataset.key = `f${i}`; b.textContent = `F${i}`;
+  fkeys.appendChild(b);
+}
+$("keysBtn").onclick = () => {
+  $("keysBar").classList.toggle("hidden");
+  $("keysBtn").classList.toggle("active", !$("keysBar").classList.contains("hidden"));
+  setTimeout(resetView, 0);
+};
+const modTaps = {};
+$("keysBar").addEventListener("pointerdown", (e) => e.preventDefault()); // keep soft keyboard open
+$("keysBar").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (b.dataset.mod) {
+    const m = b.dataset.mod, now = performance.now();
+    if (lockedMods.has(m)) { lockedMods.delete(m); mods.delete(m); }
+    else if (mods.has(m) && now - (modTaps[m] || 0) < 400) { mods.delete(m); lockedMods.add(m); }
+    else if (mods.has(m)) mods.delete(m);
+    else mods.add(m);
+    modTaps[m] = now;
+    renderMods();
+  } else if (b.dataset.key) {
+    sendKey(b.dataset.key);
+  } else if (b.dataset.combo) {
+    send({ t: "combo", keys: [...activeMods(), ...b.dataset.combo.split("+")] });
+    clearOneShotMods();
+  }
+});
+function renderMods() {
+  document.querySelectorAll("#keysBar .mod").forEach((b) => {
+    b.classList.toggle("on", mods.has(b.dataset.mod));
+    b.classList.toggle("locked", lockedMods.has(b.dataset.mod));
+  });
+}
+
+// ---------- Toolbar & settings ----------
+function renderMode() {
+  $("modeBtn").textContent = settings.mode === "touch" ? "Touch" : "Trackpad";
+}
+$("modeBtn").onclick = () => {
+  settings.mode = settings.mode === "touch" ? "trackpad" : "touch";
+  store.set("settings", settings);
+  renderMode();
+};
+$("fitBtn").onclick = resetView;
+
+const dlg = $("settings");
+$("menuBtn").onclick = () => {
+  $("quality").value = settings.quality;
+  $("fps").value = settings.fps;
+  $("res").value = settings.res;
+  $("speed").value = settings.speed;
+  $("follow").checked = settings.follow;
+  dlg.showModal();
+};
+for (const id of ["quality", "fps", "res", "speed", "follow"]) {
+  $(id).addEventListener("change", () => {
+    const el = $(id);
+    settings[id] = el.type === "checkbox" ? el.checked : (id === "res" ? el.value : +el.value);
+    store.set("settings", settings);
+    sendConfig();
+  });
+}
+$("fullscreenBtn").onclick = () => {
+  const el = document.documentElement;
+  if (document.fullscreenElement) document.exitFullscreen();
+  else (el.requestFullscreen || el.webkitRequestFullscreen || (() => {})).call(el);
+};
+$("logoutBtn").onclick = () => { dlg.close(); store.del("token"); token = null; showLogin(); };
+
+window.addEventListener("resize", () => setTimeout(resetView, 50));
+if (window.visualViewport) window.visualViewport.addEventListener("resize", () => setTimeout(resetView, 50));
+
+// ---------- Wake lock (keeps the phone screen on while connected; needs HTTPS) ----------
+let wakeLock = null;
+async function requestWakeLock() {
+  try { if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); } catch {}
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !token) return;
+  requestWakeLock();
+  if (!ws || ws.readyState > WebSocket.OPEN) connect();
+});
+
+// ---------- Boot ----------
+renderMode();
+$("remember").checked = store.get("remember", false);
+if (token) showRemote(); else showLogin();

@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="theme-color" content="#0f1115">
+  <title>Remote Desktop</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" href="icon.svg">
+  <link rel="apple-touch-icon" href="icon-180.png">
+  <meta name="apple-mobile-web-app-title" content="Remote">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Login -->
+  <section id="login" class="screen">
+    <form id="loginForm" class="card">
+      <img src="icon.svg" alt="" width="56" height="56">
+      <h1>Remote Desktop</h1>
+      <p class="muted">Enter your PIN.</p>
+      <input id="pin" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12" placeholder="PIN" required>
+      <label class="remember"><input id="remember" type="checkbox"> Remember this device (skip the PIN)</label>
+      <button type="submit" class="primary">Connect</button>
+      <p id="loginError" class="error" role="alert"></p>
+    </form>
+  </section>
+
+  <!-- Remote view -->
+  <section id="remote" class="screen hidden">
+    <header id="toolbar">
+      <div id="monitors" class="seg" role="tablist" aria-label="Monitors"></div>
+      <div class="spacer"></div>
+      <button id="modeBtn" class="tb" title="Switch between touch and trackpad mode">Touch</button>
+      <button id="kbdBtn" class="tb" title="Keyboard" aria-label="Keyboard">⌨</button>
+      <button id="keysBtn" class="tb" title="Special keys" aria-label="Special keys">⌘</button>
+      <button id="fitBtn" class="tb" title="Reset zoom" aria-label="Reset zoom">⤢</button>
+      <button id="menuBtn" class="tb" title="Settings" aria-label="Settings">⋯</button>
+    </header>
+
+    <div id="keysBar" class="hidden">
+      <div class="mods">
+        <button class="key mod" data-mod="ctrl">Ctrl</button>
+        <button class="key mod" data-mod="alt">Alt</button>
+        <button class="key mod" data-mod="shift">Shift</button>
+        <button class="key mod" data-mod="win">Win</button>
+      </div>
+      <button class="key" data-key="esc">Esc</button>
+      <button class="key" data-key="tab">Tab</button>
+      <button class="key" data-key="enter">Enter</button>
+      <button class="key" data-key="backspace">⌫</button>
+      <button class="key" data-key="delete">Del</button>
+      <button class="key" data-key="left">←</button>
+      <button class="key" data-key="up">↑</button>
+      <button class="key" data-key="down">↓</button>
+      <button class="key" data-key="right">→</button>
+      <button class="key" data-key="home">Home</button>
+      <button class="key" data-key="end">End</button>
+      <button class="key" data-key="pageup">PgUp</button>
+      <button class="key" data-key="pagedown">PgDn</button>
+      <button class="key" data-combo="ctrl+c">Copy</button>
+      <button class="key" data-combo="ctrl+v">Paste</button>
+      <button class="key" data-combo="ctrl+z">Undo</button>
+      <button class="key" data-combo="alt+tab">Alt+Tab</button>
+      <button class="key" data-combo="win+d">Desktop</button>
+      <button class="key" data-combo="win+tab">Task view</button>
+      <button class="key" data-combo="alt+f4">Close</button>
+      <button class="key" data-combo="ctrl+shift+esc">Task Mgr</button>
+      <button class="key" data-key="win">Start</button>
+      <span class="fkeys"></span>
+    </div>
+
+    <div id="stage">
+      <canvas id="screen"></canvas>
+      <div id="cursor"></div>
+      <div id="status" class="hidden"></div>
+    </div>
+
+    <textarea id="kbdInput" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Keyboard input"></textarea>
+
+    <dialog id="settings">
+      <form method="dialog">
+        <h2>Settings</h2>
+        <label>Quality
+          <select id="quality">
+            <option value="40">Low (fastest)</option>
+            <option value="60">Medium</option>
+            <option value="80">High</option>
+            <option value="92">Best</option>
+          </select>
+        </label>
+        <label>Frame rate
+          <select id="fps">
+            <option value="10">10 fps</option>
+            <option value="20">20 fps</option>
+            <option value="30">30 fps</option>
+          </select>
+        </label>
+        <label>Resolution
+          <select id="res">
+            <option value="auto">Match this device</option>
+            <option value="1280">1280 wide</option>
+            <option value="1920">1920 wide</option>
+            <option value="7680">Native</option>
+          </select>
+        </label>
+        <label>Trackpad speed
+          <input id="speed" type="range" min="0.5" max="4" step="0.25">
+        </label>
+        <label class="row"><input id="follow" type="checkbox"> Switch monitor when the cursor moves to it</label>
+        <div class="help">
+          <b>Touch mode:</b> tap = click, long-press or two-finger tap = right-click, drag = drag, two-finger swipe = scroll, pinch = zoom.<br>
+          <b>Trackpad mode:</b> slide to move the pointer, tap = click, tap-then-drag = drag, two-finger tap = right-click.
+        </div>
+        <div class="actions">
+          <button type="button" id="fullscreenBtn">Full screen</button>
+          <button type="button" id="logoutBtn">Disconnect</button>
+          <button value="close" class="primary">Done</button>
+        </div>
+      </form>
+    </dialog>
+  </section>
+
+  <script src="app.js"></script>
+</body>
+</html>
