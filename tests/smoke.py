@@ -74,4 +74,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException:
+        import traceback
+
+        # ::error:: lines become check-run annotations, readable without the full log
+        print("::error::" + traceback.format_exc().replace("\n", "%0A"))
+        raise

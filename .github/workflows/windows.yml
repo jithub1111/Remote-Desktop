@@ -27,8 +27,7 @@ jobs:
           SMOKE_GUI: "1"
         run: python tests/smoke.py
       - name: Start-with-Windows setting round-trips
-        working-directory: host
-        run: python -c "import gui; gui.set_startup(True); assert gui.get_startup(); print(gui.startup_command()); gui.set_startup(False); assert not gui.get_startup(); print('startup ok')"
+        run: python tests/startup_check.py
       - name: Build RemoteDesktopHost.exe
         working-directory: host
         run: pyinstaller --noconfirm --onefile --windowed --icon icon.ico --name RemoteDesktopHost --add-data "../client:client" server.py
