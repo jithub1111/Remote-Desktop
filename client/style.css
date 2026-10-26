@@ -35,6 +35,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
   font-size: 28px; letter-spacing: 0.3em; text-align: center; padding: 12px; border-radius: 10px;
   border: 1px solid var(--panel-2); background: var(--bg); color: var(--text);
 }
+.remember { display: flex; gap: 8px; align-items: center; justify-content: center; color: var(--muted); font-size: 14px; }
 .primary { background: var(--accent); border: 0; border-radius: 10px; padding: 12px; font-weight: 600; color: #fff; }
 
 /* Toolbar */
@@ -101,4 +102,5 @@ dialog select { background: var(--panel-2); color: var(--text); border: 0; borde
 .help { font-size: 13px; color: var(--muted); margin: 14px 0; }
 .actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 .actions button { border: 0; border-radius: 8px; padding: 10px 14px; background: var(--panel-2); }
-.actions .primary { background: var(--accent); }
+.actions .remember { display: flex; gap: 8px; align-items: center; justify-content: center; color: var(--muted); font-size: 14px; }
+.primary { background: var(--accent); }

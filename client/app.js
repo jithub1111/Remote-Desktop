@@ -26,22 +26,39 @@ const mods = new Set();      // one-shot modifiers
 const lockedMods = new Set(); // double-tapped modifiers stay on
 
 // ---------- Login ----------
-$("loginForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
+function deviceName() {
+  const ua = navigator.userAgent;
+  if (/iPad|Macintosh/.test(ua) && navigator.maxTouchPoints > 1) return "iPad";
+  if (/iPhone/.test(ua)) return "iPhone";
+  const android = ua.match(/Android[^;]*;\s*([^;)]+)/);
+  if (android) return android[1].trim();
+  if (/Windows/.test(ua)) return "Windows PC";
+  if (/Mac/.test(ua)) return "Mac";
+  return "Browser";
+}
+
+async function login(pin, remember) {
   $("loginError").textContent = "";
   try {
     const r = await fetch("api/login", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pin: $("pin").value.trim() }),
+      body: JSON.stringify({ pin, device: deviceName(), remember }),
     });
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || "Login failed");
     token = j.token;
-    store.set("token", token);
+    // Without "remember", the token lives only in memory: reopening the app asks for the PIN again.
+    if (remember) store.set("token", token); else store.del("token");
+    store.set("remember", remember);
     showRemote();
   } catch (err) {
-    $("loginError").textContent = err.message;
+    showLogin(err.message);
   }
+}
+
+$("loginForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  login($("pin").value.trim(), $("remember").checked);
 });
 
 function showLogin(msg) {
@@ -91,8 +108,8 @@ function connect() {
   ws.onclose = () => {
     if (!wsOpened) {
       // Never opened: the token is probably stale (host restarted). Check before retrying.
-      fetch("api/login", { method: "POST", body: "{}" })
-        .then(() => { store.del("token"); showLogin("Session expired. Enter the PIN again."); })
+      fetch("api/ping", { cache: "no-store" })
+        .then(() => { store.del("token"); showLogin("Please enter your PIN to reconnect."); })
         .catch(() => scheduleReconnect());
       return;
     }
@@ -567,4 +584,5 @@ document.addEventListener("visibilitychange", () => {
 
 // ---------- Boot ----------
 renderMode();
+$("remember").checked = store.get("remember", false);
 if (token) showRemote(); else showLogin();

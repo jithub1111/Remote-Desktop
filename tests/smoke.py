@@ -1,6 +1,7 @@
 """Smoke test: start the host, log in with the PIN, and receive the monitor list and one frame."""
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import time
@@ -24,6 +25,8 @@ async def check():
                 await asyncio.sleep(0.2)
         async with s.post(f"http://127.0.0.1:{PORT}/api/login", json={"pin": "000000"}) as r:
             assert r.status == 401, r.status
+        async with s.get(f"http://127.0.0.1:{PORT}/api/ping") as r:
+            assert r.status == 200
         async with s.post(f"http://127.0.0.1:{PORT}/api/login", json={"pin": PIN}) as r:
             token = (await r.json())["token"]
     except_ok = False
@@ -56,11 +59,18 @@ async def check():
 
 def main():
     cmd = sys.argv[1:] or [sys.executable, str(ROOT / "host" / "server.py")]
-    proc = subprocess.Popen(cmd + ["--port", str(PORT), "--pin", PIN, "--no-tls"])
+    # SMOKE_GUI=1 runs with the window open (closes itself) instead of --headless.
+    mode = ["--gui-test-seconds", "40"] if os.environ.get("SMOKE_GUI") else ["--headless"]
+    proc = subprocess.Popen(cmd + ["--port", str(PORT), "--pin", PIN, "--no-tls", "--no-persist"] + mode)
     try:
         asyncio.run(check())
     finally:
         proc.terminate()
+    log = Path(os.environ.get("APPDATA", "")) / "RemoteDesktopHost" / "host.log"
+    if os.environ.get("SMOKE_GUI") and log.exists():  # windowed exe logs here instead of stdout
+        text = log.read_text(encoding="utf-8", errors="replace")
+        print(text[-2000:])
+        assert "gui ok" in text, "window did not open"
 
 
 if __name__ == "__main__":

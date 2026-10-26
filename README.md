@@ -7,19 +7,34 @@ Control your Windows PC, with all of its monitors, from a phone or tablet. It wo
 
 ## Quick start (Windows)
 
-1. Install Python 3.10 or newer from python.org and tick "Add python.exe to PATH".
-2. Double-click `host\start.bat`. The first run installs dependencies.
-3. The window prints an address such as `https://192.168.1.20:8443` and a 6-digit **pairing PIN**.
-   Allow access when Windows Firewall asks (Private networks).
-4. On your phone or tablet, on the same Wi-Fi, open that address. Accept the certificate warning (the host uses its own
-   self-signed certificate), enter the PIN, and you're in.
-5. Optional: use **Share → Add to Home Screen** (iOS) or **Install app** (Android) to get a full-screen app.
+1. Download **RemoteDesktopHost.exe** from the [latest release](../../releases/latest) and double-click it.
+   Windows SmartScreen may warn because the app isn't signed: click **More info → Run anyway**.
+   Allow it when Windows Firewall asks.
+2. A window opens with a QR code, the address, and your **PIN** (you can change it with **Change PIN**; it stays the
+   same across restarts). Tick **Start with Windows** so it's always available.
+3. Scan the QR code with your phone camera (or type the address), enter the PIN, and you're in.
+4. Add it to your home screen: **Share → Add to Home Screen** (iPhone/iPad) or **⋮ → Add to Home screen** (Android).
 
-Prefer a single file? Run `host\build_exe.bat` to produce `host\dist\RemoteDesktopHost.exe`, or download the
-`RemoteDesktopHost-windows` artifact from the latest run of the **Windows host** GitHub Action.
+### Connecting when you're away from home (Tailscale)
 
-Options: `--port 8443`, `--pin 123456` (fixed PIN, also via the `RD_PIN` environment variable), `--cert/--key` (your own
-certificate), `--no-tls` (plain HTTP).
+1. Install [Tailscale](https://tailscale.com/download) on the PC and on your phone, and sign in to both with the same
+   account. Leave it switched on.
+2. Restart Remote Desktop on the PC. The window now has an **Away from home (Tailscale)** QR code. Scan that one on
+   your phone and add it to your home screen. It works both at home and away.
+3. Optional, removes the certificate warning: in the [Tailscale admin console](https://login.tailscale.com/admin/dns)
+   turn on **MagicDNS** and **HTTPS Certificates**, then restart Remote Desktop. The address becomes
+   `https://your-pc.your-tailnet.ts.net:8443` with a trusted certificate.
+
+### Running from source
+
+```
+pip install -r host/requirements.txt
+python host/server.py            # window with QR code
+python host/server.py --headless # console only
+```
+
+Options: `--port 8443`, `--pin 123456`, `--minimized`, `--cert/--key` (your own certificate), `--no-tls` (plain HTTP),
+`--no-persist` (don't read or save settings).
 
 ## Using it
 
@@ -41,10 +56,11 @@ certificate), `--no-tls` (plain HTTP).
 
 ## Security
 
-- Every session needs the pairing PIN. After 5 wrong PINs, logins are locked for 60 seconds.
-- Traffic is encrypted with TLS by default.
-- The MVP is meant for your home network. Don't port-forward it to the internet; remote access over the internet is
-  the next milestone (see below).
+- Every connection asks for the PIN, unless you tick **Remember this device** on that phone.
+  **Forget remembered devices** in the PC window revokes them all. After 5 wrong PINs, logins pause for 60 seconds.
+- Traffic is always encrypted (TLS, and also Tailscale's WireGuard encryption when away from home).
+- Never port-forward the app on your router. Use Tailscale for access from outside: only your own signed-in devices
+  can reach the PC.
 
 ## Known limitations (MVP)
 
@@ -56,15 +72,15 @@ certificate), `--no-tls` (plain HTTP).
 
 ## Roadmap
 
-1. WebRTC video (H.264, hardware encoding) for lower latency and bandwidth.
-2. Internet access: a small signaling server with STUN/TURN, so you can connect from anywhere without port forwarding.
-3. Windows service for UAC/lock-screen control and start-on-boot.
-4. Clipboard sync, audio, file transfer.
+1. WebRTC video (H.264, hardware encoding) for lower latency and bandwidth on mobile data.
+2. Windows service for UAC/lock-screen control.
+3. Clipboard sync, audio, file transfer.
 
 ## Development
 
 ```
 pip install -r host/requirements.txt
-python host/server.py --no-tls
 python tests/smoke.py        # starts the host, logs in, checks a frame arrives
 ```
+
+Pushing a `v*` tag builds the .exe on GitHub Actions and publishes it as a release.

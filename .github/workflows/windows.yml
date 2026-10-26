@@ -3,8 +3,12 @@ name: Windows host
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -16,14 +20,28 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: python -m pip install -r host/requirements.txt pyinstaller
-      - name: Smoke test (source)
+      - name: Smoke test (source, console)
         run: python tests/smoke.py
+      - name: Smoke test (source, window)
+        env:
+          SMOKE_GUI: "1"
+        run: python tests/smoke.py
+      - name: Start-with-Windows setting round-trips
+        working-directory: host
+        run: python -c "import gui; gui.set_startup(True); assert gui.get_startup(); print(gui.startup_command()); gui.set_startup(False); assert not gui.get_startup(); print('startup ok')"
       - name: Build RemoteDesktopHost.exe
         working-directory: host
-        run: pyinstaller --noconfirm --onefile --name RemoteDesktopHost --add-data "../client:client" server.py
-      - name: Smoke test (exe)
+        run: pyinstaller --noconfirm --onefile --windowed --icon icon.ico --name RemoteDesktopHost --add-data "../client:client" server.py
+      - name: Smoke test (exe, window)
+        env:
+          SMOKE_GUI: "1"
         run: python tests/smoke.py host/dist/RemoteDesktopHost.exe
       - uses: actions/upload-artifact@v4
         with:
           name: RemoteDesktopHost-windows
           path: host/dist/RemoteDesktopHost.exe
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" host/dist/RemoteDesktopHost.exe --title "Remote Desktop ${{ github.ref_name }}" --notes "Download RemoteDesktopHost.exe and double-click it. See the README for setup."

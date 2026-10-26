@@ -3,12 +3,14 @@
 Captures each monitor, streams it as JPEG frames over a WebSocket, and injects
 mouse/keyboard input sent by the phone/tablet web client.
 
-Run:  python server.py [--port 8443] [--pin 123456] [--cert cert.pem --key key.pem] [--no-tls]
+Run:  python server.py [--port 8443] [--pin 123456] [--headless] [--no-tls] [--cert cert.pem --key key.pem]
 """
 import argparse
 import asyncio
+import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import os
 import secrets
@@ -45,6 +47,7 @@ if getattr(sys, "frozen", False):  # PyInstaller bundle
 else:
     CLIENT_DIR = Path(__file__).resolve().parent.parent / "client"
 
+APP_NAME = "RemoteDesktopHost"
 MAX_LOGIN_FAILURES = 5
 LOCKOUT_SECONDS = 60
 
@@ -81,6 +84,12 @@ for _name in ("insert", "print_screen", "menu"):
         KEYS[_name.replace("_", "")] = getattr(keyboard.Key, _name)
 
 
+def data_dir():
+    base = Path(os.environ.get("APPDATA") or Path.home() / ".config") / APP_NAME
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
 def resolve_key(name):
     if name in KEYS:
         return KEYS[name]
@@ -103,29 +112,75 @@ def list_monitors():
 
 
 class Auth:
-    def __init__(self, pin):
+    """Every connection needs the PIN unless the phone chose "remember this device".
+    Remembered devices are stored as SHA-256 hashes of their tokens; other tokens
+    live only in memory and die when the host restarts."""
+
+    def __init__(self, pin, store_path=None):
         self.pin = pin
-        self.tokens = set()
+        self.store_path = store_path
+        self.devices = {}
+        self.sessions = set()
         self.failures = 0
         self.locked_until = 0.0
+        self.lock = threading.Lock()
+        if store_path and Path(store_path).exists():
+            try:
+                self.devices = json.loads(Path(store_path).read_text())
+            except Exception as e:
+                print(f"could not read paired devices: {e}")
 
-    def login(self, pin):
+    @staticmethod
+    def _hash(token):
+        return hashlib.sha256(token.encode()).hexdigest()
+
+    def _save(self):
+        if self.store_path:
+            Path(self.store_path).write_text(json.dumps(self.devices, indent=1))
+
+    def login(self, pin, device_name="", remember=False):
         now = time.monotonic()
-        if now < self.locked_until:
-            return None, int(self.locked_until - now) + 1
-        if hmac.compare_digest(str(pin).encode(), self.pin.encode()):
-            self.failures = 0
-            token = secrets.token_urlsafe(32)
-            self.tokens.add(token)
-            return token, 0
-        self.failures += 1
-        if self.failures >= MAX_LOGIN_FAILURES:
-            self.failures = 0
-            self.locked_until = now + LOCKOUT_SECONDS
-        return None, 0
+        with self.lock:
+            if now < self.locked_until:
+                return None, int(self.locked_until - now) + 1
+            if hmac.compare_digest(str(pin).encode(), self.pin.encode()):
+                self.failures = 0
+                token = secrets.token_urlsafe(32)
+                h = self._hash(token)
+                if remember:
+                    self.devices[h] = {"name": str(device_name)[:80], "paired": int(time.time())}
+                    self._save()
+                else:
+                    self.sessions.add(h)
+                return token, 0
+            self.failures += 1
+            if self.failures >= MAX_LOGIN_FAILURES:
+                self.failures = 0
+                self.locked_until = now + LOCKOUT_SECONDS
+            return None, 0
 
     def check(self, token):
-        return bool(token) and any(hmac.compare_digest(token, t) for t in self.tokens)
+        if not token:
+            return False
+        h = self._hash(token)
+        return h in self.sessions or h in self.devices
+
+    def set_pin(self, pin):
+        with self.lock:
+            self.pin = pin
+
+    def forget_all(self):
+        with self.lock:
+            self.devices = {}
+            self.sessions = set()
+            self._save()
+
+
+class Status:
+    """Connected clients, read by the GUI."""
+
+    def __init__(self):
+        self.clients = []
 
 
 class Session:
@@ -273,7 +328,8 @@ class Session:
         return False
 
 
-def make_app(auth):
+def make_app(auth, status=None):
+    status = status or Status()
     async def index(request):
         return web.FileResponse(CLIENT_DIR / "index.html")
 
@@ -282,12 +338,15 @@ def make_app(auth):
             body = await request.json()
         except Exception:
             body = {}
-        token, wait = auth.login(body.get("pin", ""))
+        token, wait = auth.login(body.get("pin", ""), body.get("device", ""), bool(body.get("remember")))
         if token:
             return web.json_response({"token": token})
         if wait:
             return web.json_response({"error": f"Too many attempts. Try again in {wait}s."}, status=429)
         return web.json_response({"error": "Wrong PIN"}, status=401)
+
+    async def ping(request):
+        return web.json_response({"ok": True})
 
     async def ws_handler(request):
         if not auth.check(request.query.get("token", "")):
@@ -298,6 +357,7 @@ def make_app(auth):
         await sess.hello()
         peer = request.remote
         print(f"client connected: {peer}")
+        status.clients.append(peer)
         frames = asyncio.create_task(sess.frame_loop())
         try:
             async for m in ws:
@@ -311,6 +371,7 @@ def make_app(auth):
                     print(f"bad input {m.data[:200]!r}: {e}")
         finally:
             frames.cancel()
+            status.clients.remove(peer)
             print(f"client disconnected: {peer}")
         return ws
 
@@ -324,6 +385,7 @@ def make_app(auth):
     app = web.Application(middlewares=[no_cache])
     app.router.add_get("/", index)
     app.router.add_post("/api/login", login)
+    app.router.add_get("/api/ping", ping)
     app.router.add_get("/ws", ws_handler)
     app.router.add_static("/", CLIENT_DIR)
     return app
@@ -332,19 +394,17 @@ def make_app(auth):
 def ensure_self_signed_cert():
     """Create (once) a self-signed certificate so the phone gets a secure context
     (needed for keep-screen-awake and full-screen install)."""
-    base = Path(os.environ.get("APPDATA") or Path.home() / ".config") / "RemoteDesktopHost"
+    base = data_dir()
     cert, key = base / "cert.pem", base / "key.pem"
     if cert.exists() and key.exists():
         return str(cert), str(key)
     import datetime
-    import ipaddress
 
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.x509.oid import NameOID
 
-    base.mkdir(parents=True, exist_ok=True)
     pk = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Remote Desktop Host")])
     alt = [x509.DNSName(socket.gethostname()), x509.DNSName("localhost")]
@@ -365,12 +425,65 @@ def ensure_self_signed_cert():
     return str(cert), str(key)
 
 
+TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def tailscale_exe():
+    import shutil
+
+    exe = shutil.which("tailscale")
+    if not exe and sys.platform == "win32":
+        cand = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tailscale" / "tailscale.exe"
+        exe = str(cand) if cand.exists() else None
+    return exe
+
+
+def run_tailscale(*args, timeout=10):
+    import subprocess
+
+    exe = tailscale_exe()
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return r if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def tailscale_ips():
+    """IPv4 addresses Tailscale gave this PC (empty if not installed or not signed in)."""
+    r = run_tailscale("ip", "-4", timeout=5)
+    return [ip.strip() for ip in r.stdout.split() if ip.strip()] if r else []
+
+
+def tailscale_cert():
+    """Get a real HTTPS certificate for this PC's Tailscale name (pc.tailnet.ts.net).
+    Works once "HTTPS Certificates" is enabled in the Tailscale admin console.
+    Returns (hostname, cert_path, key_path) or None."""
+    r = run_tailscale("status", "--json", timeout=5)
+    if not r:
+        return None
+    try:
+        name = json.loads(r.stdout)["Self"]["DNSName"].rstrip(".")
+    except Exception:
+        return None
+    if not name:
+        return None
+    cert, key = data_dir() / "tailscale-cert.pem", data_dir() / "tailscale-key.pem"
+    if not run_tailscale("cert", "--cert-file", str(cert), "--key-file", str(key), name, timeout=60):
+        print("Tailscale HTTPS certificate not available (enable HTTPS Certificates in the Tailscale admin console)")
+        return None
+    return name, str(cert), str(key)
+
+
 def local_ips():
-    ips = set()
+    primary, ips = None, set()
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("10.255.255.255", 1))
-        ips.add(s.getsockname()[0])
+        primary = s.getsockname()[0]
         s.close()
     except Exception:
         pass
@@ -379,40 +492,169 @@ def local_ips():
             ips.add(info[4][0])
     except Exception:
         pass
-    ips.discard("127.0.0.1")
-    return sorted(ips) or ["127.0.0.1"]
+    ips.update(tailscale_ips())
+    ips = {ip for ip in ips if not ip.startswith(("127.", "169.254."))}
+    if primary:
+        ips.discard(primary)
+    # Default-route (usually Wi-Fi/Ethernet) address first.
+    return ([primary] if primary else []) + sorted(ips) or ["127.0.0.1"]
 
 
-def main():
+def is_tailscale(ip):
+    try:
+        return ipaddress.ip_address(ip) in TAILSCALE_NET
+    except ValueError:
+        return False
+
+
+def load_settings():
+    try:
+        return json.loads((data_dir() / "settings.json").read_text())
+    except Exception:
+        return {}
+
+
+def save_settings(settings):
+    (data_dir() / "settings.json").write_text(json.dumps(settings, indent=1))
+
+
+def valid_pin(pin):
+    return pin.isdigit() and 4 <= len(pin) <= 10
+
+
+class Host:
+    """Everything the GUI or console needs to show: addresses, PIN, status."""
+
+    def __init__(self, args):
+        if not args.no_tls and not (args.cert and args.key):
+            args.cert, args.key = ensure_self_signed_cert()
+        self.args = args
+        self.settings = {} if args.no_persist else load_settings()
+        if args.pin:
+            self.pin = args.pin
+        else:
+            self.pin = self.settings.get("pin") or f"{secrets.randbelow(10**6):06d}"
+            if not args.no_persist and self.settings.get("pin") != self.pin:
+                self.settings["pin"] = self.pin
+                save_settings(self.settings)
+        self.ssl_ctx = None
+        self.ts_name = None
+        if args.cert and args.key:
+            self.ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            self.ssl_ctx.load_cert_chain(args.cert, args.key)
+            ts = None if args.no_persist else tailscale_cert()
+            if ts:
+                # Serve the trusted Tailscale certificate to clients that connect by that name.
+                self.ts_name, ts_cert, ts_key = ts
+                ts_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+                ts_ctx.load_cert_chain(ts_cert, ts_key)
+
+                def pick(sock, server_name, _ctx):
+                    if server_name and server_name.lower() == self.ts_name.lower():
+                        sock.context = ts_ctx
+
+                self.ssl_ctx.sni_callback = pick
+        self.scheme = "https" if self.ssl_ctx else "http"
+        self.auth = Auth(self.pin, None if args.no_persist else data_dir() / "devices.json")
+        self.status = Status()
+
+    def change_pin(self, pin):
+        if not valid_pin(pin):
+            raise ValueError("The PIN must be 4 to 10 digits.")
+        self.pin = pin
+        self.auth.set_pin(pin)
+        if not self.args.no_persist:
+            self.settings["pin"] = pin
+            save_settings(self.settings)
+
+    def addresses(self):
+        """[(label, url)]: home network first, then Tailscale ("away from home")."""
+        home, away = [], []
+        for ip in local_ips():
+            url = f"{self.scheme}://{ip}:{self.args.port}"
+            (away if is_tailscale(ip) else home).append(url)
+        if self.ts_name:
+            # Trusted certificate, and the name works at home too while Tailscale is on.
+            away = [f"https://{self.ts_name}:{self.args.port}"]
+        out = [("At home (same Wi-Fi)", u) for u in home]
+        out += [("Away from home (Tailscale)", u) for u in away]
+        return out
+
+    def urls(self):
+        return [u for _, u in self.addresses()]
+
+
+    def app(self):
+        return make_app(self.auth, self.status)
+
+    def print_banner(self):
+        print("=" * 52)
+        print(" Remote Desktop host is running")
+        for m in list_monitors()[1:]:
+            print(f"  {m['name']}: {m['width']}x{m['height']} at ({m['left']},{m['top']})")
+        print(" Open on your phone/tablet:")
+        for label, u in self.addresses():
+            print(f"   {u}   ({label})")
+        print(f" PIN: {self.pin}")
+        print("=" * 52)
+
+    def run_forever(self):
+        web.run_app(self.app(), host=self.args.host, port=self.args.port, ssl_context=self.ssl_ctx, print=None)
+
+    def start_in_thread(self):
+        """Run the server on a background thread (used by the GUI)."""
+        ready = threading.Event()
+        errors = []
+
+        def run():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            runner = web.AppRunner(self.app())
+            try:
+                loop.run_until_complete(runner.setup())
+                site = web.TCPSite(runner, self.args.host, self.args.port, ssl_context=self.ssl_ctx)
+                loop.run_until_complete(site.start())
+            except Exception as e:
+                errors.append(e)
+                ready.set()
+                return
+            ready.set()
+            loop.run_forever()
+
+        threading.Thread(target=run, daemon=True, name="server").start()
+        ready.wait()
+        if errors:
+            raise errors[0]
+
+
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Remote desktop host agent")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8443)
-    p.add_argument("--pin", default=os.environ.get("RD_PIN"), help="pairing PIN (random if omitted)")
+    p.add_argument("--pin", default=os.environ.get("RD_PIN"), help="PIN (default: the saved one, random on first run)")
     p.add_argument("--cert", help="TLS certificate (PEM)")
     p.add_argument("--key", help="TLS private key (PEM)")
     p.add_argument("--no-tls", action="store_true", help="serve plain HTTP instead of HTTPS")
-    args = p.parse_args()
-    if not args.no_tls and not (args.cert and args.key):
-        args.cert, args.key = ensure_self_signed_cert()
+    p.add_argument("--headless", action="store_true", help="no window; print the address and PIN to the console")
+    p.add_argument("--minimized", action="store_true", help="start with the window minimized")
+    p.add_argument("--no-persist", action="store_true", help="don't read or save the PIN, devices or Tailscale cert")
+    p.add_argument("--gui-test-seconds", type=float, default=0, help=argparse.SUPPRESS)
+    return p.parse_args(argv)
 
-    pin = args.pin or f"{secrets.randbelow(10**6):06d}"
-    ssl_ctx = None
-    if args.cert and args.key:
-        ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-        ssl_ctx.load_cert_chain(args.cert, args.key)
-    scheme = "https" if ssl_ctx else "http"
 
-    print("=" * 52)
-    print(" Remote Desktop host is running")
-    for m in list_monitors()[1:]:
-        print(f"  {m['name']}: {m['width']}x{m['height']} at ({m['left']},{m['top']})")
-    print(" Open on your phone/tablet (same Wi-Fi):")
-    for ip in local_ips():
-        print(f"   {scheme}://{ip}:{args.port}")
-    print(f" Pairing PIN: {pin}")
-    print("=" * 52)
+def main():
+    if sys.stdout is None:  # windowed .exe has no console; keep a log instead
+        log = open(data_dir() / "host.log", "a", buffering=1, encoding="utf-8")
+        sys.stdout = sys.stderr = log
+    args = parse_args()
+    host = Host(args)
+    if args.headless:
+        host.print_banner()
+        host.run_forever()
+        return
+    import gui  # tkinter window with the QR code
 
-    web.run_app(make_app(Auth(pin)), host=args.host, port=args.port, ssl_context=ssl_ctx, print=None)
+    gui.run(host)
 
 
 if __name__ == "__main__":
