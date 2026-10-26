@@ -37,7 +37,8 @@ def get_startup():
 def set_startup(enabled):
     import winreg
 
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+    # CreateKeyEx also opens it; the Run key can be missing on a fresh profile.
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if enabled:
             winreg.SetValueEx(k, RUN_VALUE, 0, winreg.REG_SZ, startup_command())
         else:
