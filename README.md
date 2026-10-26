@@ -83,4 +83,4 @@ pip install -r host/requirements.txt
 python tests/smoke.py        # starts the host, logs in, checks a frame arrives
 ```
 
-Pushing a `v*` tag builds the .exe on GitHub Actions and publishes it as a release.
+Every merge to `main` builds the .exe on GitHub Actions and publishes it as the latest release.

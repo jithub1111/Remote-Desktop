@@ -3,7 +3,6 @@ name: Windows host
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -40,7 +39,12 @@ jobs:
           name: RemoteDesktopHost-windows
           path: host/dist/RemoteDesktopHost.exe
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+        # Every change merged to main becomes the "latest" download.
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" host/dist/RemoteDesktopHost.exe --title "Remote Desktop ${{ github.ref_name }}" --notes "Download RemoteDesktopHost.exe and double-click it. See the README for setup."
+        run: >-
+          gh release create "v0.1.${{ github.run_number }}" host/dist/RemoteDesktopHost.exe
+          --target "${{ github.sha }}" --latest
+          --title "Remote Desktop 0.1.${{ github.run_number }}"
+          --notes "Download RemoteDesktopHost.exe below and double-click it. Setup steps are in the README."
