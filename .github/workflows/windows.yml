@@ -1,0 +1,29 @@
+name: Windows host
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r host/requirements.txt pyinstaller
+      - name: Smoke test (source)
+        run: python tests/smoke.py
+      - name: Build RemoteDesktopHost.exe
+        working-directory: host
+        run: pyinstaller --noconfirm --onefile --name RemoteDesktopHost --add-data "../client:client" server.py
+      - name: Smoke test (exe)
+        run: python tests/smoke.py host/dist/RemoteDesktopHost.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RemoteDesktopHost-windows
+          path: host/dist/RemoteDesktopHost.exe
