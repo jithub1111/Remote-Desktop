@@ -62,15 +62,27 @@ def main():
     # SMOKE_GUI=1 runs with the window open (closes itself) instead of --headless.
     mode = ["--gui-test-seconds", "40"] if os.environ.get("SMOKE_GUI") else ["--headless"]
     proc = subprocess.Popen(cmd + ["--port", str(PORT), "--pin", PIN, "--no-tls", "--no-persist"] + mode)
+    log = Path(os.environ.get("APPDATA", "")) / "RemoteDesktopHost" / "host.log"
+    log_start = log.stat().st_size if log.exists() else 0
     try:
         asyncio.run(check())
+        if os.environ.get("SMOKE_GUI") and sys.argv[1:]:  # testing the built exe
+            # Windowed exe logs to a file instead of stdout. The server answers before the
+            # window has finished building, so wait for the window's line rather than racing it.
+            deadline = time.monotonic() + 30
+            text = ""
+            while time.monotonic() < deadline:
+                if log.exists():
+                    with open(log, encoding="utf-8", errors="replace") as f:
+                        f.seek(log_start)
+                        text = f.read()
+                    if "gui ok" in text:
+                        break
+                time.sleep(0.5)
+            print(text[-2000:])
+            assert "gui ok" in text, "window did not open"
     finally:
         proc.terminate()
-    log = Path(os.environ.get("APPDATA", "")) / "RemoteDesktopHost" / "host.log"
-    if os.environ.get("SMOKE_GUI") and log.exists():  # windowed exe logs here instead of stdout
-        text = log.read_text(encoding="utf-8", errors="replace")
-        print(text[-2000:])
-        assert "gui ok" in text, "window did not open"
 
 
 if __name__ == "__main__":
