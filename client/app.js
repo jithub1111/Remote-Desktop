@@ -118,7 +118,7 @@ function connect() {
   setStatus("Connecting…");
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(token)}`);
-  ws.binaryType = "blob";
+  ws.binaryType = "arraybuffer";
   wsOpened = false;
   ws.onopen = () => {
     wsOpened = true;
@@ -129,9 +129,10 @@ function connect() {
   };
   ws.onmessage = (ev) => {
     if (typeof ev.data === "string") onJson(JSON.parse(ev.data));
+    else if (isAudio(ev.data)) onAudio(ev.data);
     else {
       send({ t: "ack" }); // lets the host send the next frame (flow control)
-      onFrame(ev.data, nextCrop);
+      onFrame(new Blob([ev.data], { type: "image/jpeg" }), nextCrop);
     }
   };
   ws.onclose = () => {
@@ -167,7 +168,7 @@ function sendConfig(extra) {
   send(Object.assign({
     t: "config", quality: +settings.quality, fps: +settings.fps,
     maxWidth: maxWidth(), follow: settings.follow, monitor: currentMonitor, adaptive: settings.adaptive,
-    crop: sentCrop,
+    crop: sentCrop, audio: !!(settings.audio && audioCtx),
   }, extra || {}));
 }
 
@@ -190,6 +191,10 @@ function onJson(msg) {
   } else if (msg.t === "stats") {
     stats = msg;
     renderStats();
+  } else if (msg.t === "audio" && msg.error) {
+    setSound(false);
+    setStatus("Sound isn't available from this PC right now.");
+    setTimeout(() => setStatus(""), 4000);
   } else if (msg.t === "clip") {
     setPcClip(msg.text);
   }
@@ -742,6 +747,62 @@ $("fullscreenBtn").onclick = () => {
 };
 $("logoutBtn").onclick = () => { dlg.close(); store.del("token"); token = null; showLogin(); };
 
+// ---------- Sound from the PC ----------
+// The host sends "AU" + 20 ms of 16-bit stereo PCM. Packets are queued slightly ahead
+// of time so small Wi-Fi hiccups don't cause gaps.
+const AUDIO_RATE = 32000, AUDIO_AHEAD = 0.08;
+let audioCtx = null, playHead = 0;
+function isAudio(buf) {
+  const b = new Uint8Array(buf, 0, 2);
+  return b[0] === 0x41 && b[1] === 0x55; // "AU" (pictures start with 0xFF 0xD8)
+}
+function onAudio(buf) {
+  if (!audioCtx || !settings.audio) return;
+  const pcm = new Int16Array(buf, 2);
+  const n = pcm.length >> 1;
+  if (!n) return;
+  const ab = audioCtx.createBuffer(2, n, AUDIO_RATE);
+  const left = ab.getChannelData(0), right = ab.getChannelData(1);
+  for (let i = 0; i < n; i++) { left[i] = pcm[2 * i] / 32768; right[i] = pcm[2 * i + 1] / 32768; }
+  const now = audioCtx.currentTime;
+  // Too close (would gap) or drifted too far behind: start fresh a little ahead.
+  if (playHead < now + 0.01 || playHead > now + 0.4) playHead = now + AUDIO_AHEAD;
+  const src = audioCtx.createBufferSource();
+  src.buffer = ab;
+  src.connect(audioCtx.destination);
+  src.start(playHead);
+  playHead += ab.duration;
+}
+function ensureAudio() {
+  // Browsers only allow sound to start from a tap, so this runs inside one.
+  try {
+    if (navigator.audioSession) navigator.audioSession.type = "playback"; // play even with the iPhone silent switch on
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state !== "running") audioCtx.resume();
+    return true;
+  } catch { return false; }
+}
+function renderSound() {
+  const on = !!(settings.audio && audioCtx);
+  $("soundBtn").textContent = on ? "🔊" : "🔇";
+  $("soundBtn").classList.toggle("active", on);
+}
+function setSound(on) {
+  settings.audio = on && ensureAudio();
+  store.set("settings", settings);
+  if (!settings.audio && audioCtx) audioCtx.suspend();
+  send({ t: "config", audio: !!settings.audio });
+  renderSound();
+}
+$("soundBtn").onclick = () => setSound(!(settings.audio && audioCtx));
+// Sound was on last time: turn it back on with the first tap anywhere.
+document.addEventListener("pointerdown", () => {
+  if (settings.audio && !audioCtx && !$("remote").classList.contains("hidden") && ensureAudio()) {
+    send({ t: "config", audio: true });
+    renderSound();
+  }
+}, true);
+
 // ---------- Clipboard ----------
 let pcClip = null;
 const clipDlg = $("clipDlg");
@@ -809,5 +870,6 @@ document.addEventListener("visibilitychange", () => {
 
 // ---------- Boot ----------
 renderMode();
+renderSound();
 $("remember").checked = store.get("remember", false);
 if (token) showRemote(); else showLogin();

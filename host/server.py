@@ -43,6 +43,7 @@ from aiohttp import WSMsgType, web
 from PIL import Image
 from pynput import keyboard, mouse
 
+import audio
 import capture_dxgi
 import clipboard
 
@@ -233,6 +234,8 @@ class Session:
         self.sent_bytes = 0
         self.backend = None    # "DXGI" (fast) or "GDI" (fallback), for the stats line
         self.clip_text = None  # last clipboard text the phone and PC agreed on
+        self.audio = None      # audio.Listener while sound is on
+        self.audio_error_sent = False
 
     def mon(self):
         idx = self.monitor if self.monitor < len(self.mons) else 0
@@ -408,6 +411,34 @@ class Session:
         finally:
             pool.shutdown(wait=False)
 
+    def set_audio(self, on):
+        if on and self.audio is None:
+            self.audio = audio.subscribe(asyncio.get_running_loop())
+            self.audio_error_sent = False
+        elif not on and self.audio is not None:
+            audio.unsubscribe(self.audio)
+            self.audio = None
+
+    async def audio_loop(self):
+        """Forward PC sound packets to this device while sound is on."""
+        try:
+            while not self.ws.closed:
+                listener = self.audio
+                if listener is None:
+                    await asyncio.sleep(0.2)
+                    continue
+                try:
+                    packet = await asyncio.wait_for(listener.queue.get(), timeout=2)
+                except asyncio.TimeoutError:
+                    if audio.last_error and not self.audio_error_sent:
+                        self.audio_error_sent = True
+                        await self.send_json({"t": "audio", "error": audio.last_error})
+                    continue
+                if listener is self.audio:
+                    await self.ws.send_bytes(packet)
+        finally:
+            self.set_audio(False)
+
     def set_clipboard(self, text, paste=False):
         text = str(text)[:clipboard.MAX_CHARS]
         self.clip_text = text  # don't echo it straight back to the phone
@@ -474,6 +505,8 @@ class Session:
                 self.follow = bool(msg["follow"])
             if "crop" in msg:
                 self.crop = valid_crop(msg["crop"])
+            if "audio" in msg:
+                self.set_audio(bool(msg["audio"]))
             self.force = True
             return True
         elif t == "refresh":
@@ -515,7 +548,7 @@ def make_app(auth, status=None):
         peer = request.remote
         print(f"client connected: {peer}")
         status.clients.append(peer)
-        tasks = [asyncio.create_task(c) for c in (sess.frame_loop(), sess.cursor_loop(), sess.stats_loop(), sess.clip_loop())]
+        tasks = [asyncio.create_task(c) for c in (sess.frame_loop(), sess.cursor_loop(), sess.stats_loop(), sess.clip_loop(), sess.audio_loop())]
         try:
             async for m in ws:
                 if m.type != WSMsgType.TEXT:
