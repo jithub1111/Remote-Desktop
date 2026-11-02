@@ -6,3 +6,4 @@ cryptography>=41
 qrcode>=7.4
 dxcam==0.3.0; sys_platform == "win32"
 soundcard==0.4.6; sys_platform == "win32"
+numpy>=1.24

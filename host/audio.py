@@ -1,7 +1,7 @@
 """Send the PC's sound to connected devices.
 
-On Windows this records what the speakers are playing (WASAPI loopback, via the
-soundcard package): nothing changes on the PC, it keeps playing normally.
+On Windows this records what every output device is playing (WASAPI loopback, via
+the soundcard package) and mixes it: nothing changes on the PC, it keeps playing normally.
 One capture thread serves every connected device and only runs while at least
 one of them has sound turned on.
 
@@ -54,18 +54,56 @@ def unsubscribe(listener):
         _listeners.discard(listener)
 
 
+def _com_init():
+    """Make sure this thread can use Windows' audio (COM) APIs."""
+    import ctypes
+
+    ctypes.windll.ole32.CoInitializeEx(None, 0)  # multithreaded; harmless if already done
+
+
 def _windows_source():
+    """Mix what every output device on the PC is playing (speakers, headset, monitor
+    speakers...). The default device sets the pace; the others are added in when
+    they have sound ready."""
+    import collections
+
     import numpy as np
     import soundcard as sc
 
     warnings.filterwarnings("ignore", message="data discontinuity")
-    speaker = sc.default_speaker()
-    mic = sc.get_microphone(id=str(speaker.id), include_loopback=True)
-    print(f"audio: sending sound from {speaker.name}")
-    with mic.recorder(samplerate=RATE, channels=2, blocksize=CHUNK) as rec:
-        while True:
-            data = rec.record(numframes=CHUNK)
-            yield (np.clip(data, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+    _com_init()
+    default = sc.default_speaker()
+    others = [s for s in sc.all_speakers() if s.id != default.id]
+    stop = threading.Event()
+    extra = []  # one queue of 20 ms blocks per other device
+
+    def record_other(speaker, q):
+        _com_init()
+        try:
+            mic = sc.get_microphone(id=str(speaker.id), include_loopback=True)
+            with mic.recorder(samplerate=RATE, channels=2, blocksize=CHUNK) as rec:
+                while not stop.is_set():
+                    q.append(rec.record(numframes=CHUNK))
+        except Exception as e:
+            print(f"audio: can't listen to {speaker.name}: {e}")
+
+    for speaker in others:
+        q = collections.deque(maxlen=10)  # keeps at most 0.2 s, so slow devices can't add delay
+        extra.append(q)
+        threading.Thread(target=record_other, args=(speaker, q), daemon=True, name="audio-extra").start()
+    names = ", ".join([default.name] + [s.name for s in others])
+    print(f"audio: sending sound from {names}")
+    mic = sc.get_microphone(id=str(default.id), include_loopback=True)
+    try:
+        with mic.recorder(samplerate=RATE, channels=2, blocksize=CHUNK) as rec:
+            while True:
+                data = rec.record(numframes=CHUNK)
+                for q in extra:
+                    if q:
+                        data = data + q.popleft()
+                yield (np.clip(data, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+    finally:
+        stop.set()
 
 
 def _test_tone_source():

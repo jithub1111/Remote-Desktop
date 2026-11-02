@@ -19,13 +19,15 @@ let front = 0;
 const cropBufs = [$("crop0"), $("crop1")];
 let cropFront = 0;
 let nextCrop = null;   // where the next binary frame belongs, from the host's "frame" message
+let nextPatch = null;  // ...or which piece of the whole picture it replaces
+const patchEls = [];   // pieces laid over the current whole picture
 let sentCrop = null, cropTimer = null;
 const frame = { w: 0, h: 0 };
 const cursorEl = $("cursor"), statusEl = $("status");
 
 const savedSettings = store.get("settings", {});
 const settings = Object.assign(
-  { quality: 60, fps: 30, res: "auto", speed: 1, follow: false, mode: "touch", adaptive: true, cmdCtrl: true },
+  { quality: 60, fps: 30, res: "auto", speed: 1, follow: false, mode: "touch", adaptive: true, cmdCtrl: true, priority: true },
   savedSettings
 );
 if (savedSettings.v !== 2) {
@@ -132,7 +134,8 @@ function connect() {
     else if (isAudio(ev.data)) onAudio(ev.data);
     else {
       send({ t: "ack" }); // lets the host send the next frame (flow control)
-      onFrame(new Blob([ev.data], { type: "image/jpeg" }), nextCrop);
+      onFrame(new Blob([ev.data], { type: "image/jpeg" }), nextCrop, nextPatch);
+      nextPatch = null;
     }
   };
   ws.onclose = () => {
@@ -168,7 +171,7 @@ function sendConfig(extra) {
   send(Object.assign({
     t: "config", quality: +settings.quality, fps: +settings.fps,
     maxWidth: maxWidth(), follow: settings.follow, monitor: currentMonitor, adaptive: settings.adaptive,
-    crop: sentCrop, audio: !!(settings.audio && audioCtx),
+    crop: sentCrop, patches: true, priority: settings.priority, audio: !!(settings.audio && audioCtx),
   }, extra || {}));
 }
 
@@ -179,6 +182,7 @@ function onJson(msg) {
     renderMonitors();
   } else if (msg.t === "frame") {
     nextCrop = msg.crop;
+    nextPatch = msg.patch || null;
   } else if (msg.t === "switched") {
     currentMonitor = msg.current;
     renderMonitors();
@@ -234,17 +238,47 @@ function renderStats() {
 }
 
 // ---------- Frames ----------
-let decoding = false, pending = null;
-async function onFrame(blob, crop) {
-  if (decoding) { pending = [blob, crop]; return; } // keep only the newest waiting frame
+// Pictures are shown strictly in order. A whole picture makes everything queued before
+// it unnecessary; a patch only makes sense on top of what came before, so never skip one.
+let decoding = false;
+let queue = [];
+function onFrame(blob, crop, patch) {
+  if (crop) queue = queue.filter((f) => !f.crop);          // a newer zoomed view replaces older ones
+  else if (!patch) queue = queue.filter((f) => f.crop);    // a whole picture replaces older wholes and patches
+  queue.push({ blob, crop, patch });
+  if (!decoding) drainFrames();
+}
+async function drainFrames() {
   decoding = true;
-  try {
-    if (crop) await showCrop(blob, crop); else await showFull(blob);
-  } catch (e) {
-    console.warn("frame decode failed", e);
+  while (queue.length) {
+    const { blob, crop, patch } = queue.shift();
+    try {
+      if (patch) await showPatch(blob, patch);
+      else if (crop) await showCrop(blob, crop);
+      else await showFull(blob);
+    } catch (e) {
+      console.warn("frame decode failed", e);
+    }
   }
   decoding = false;
-  if (pending) { const [b, c] = pending; pending = null; onFrame(b, c); }
+}
+
+async function showPatch(blob, [x0, y0, x1, y1]) {
+  if (!frame.w) return;
+  const el = new Image();
+  el.className = "patch";
+  el.alt = "";
+  Object.assign(el.style, {
+    left: x0 * 100 + "%", top: y0 * 100 + "%", width: (x1 - x0) * 100 + "%", height: (y1 - y0) * 100 + "%",
+  });
+  const url = URL.createObjectURL(blob);
+  el.src = url;
+  try { await el.decode(); } catch (e) { URL.revokeObjectURL(url); throw e; }
+  screenEl.insertBefore(el, cropBufs[0]); // above the whole picture, below zoomed detail
+  patchEls.push(el);
+}
+function clearPatches() {
+  for (const el of patchEls.splice(0)) { URL.revokeObjectURL(el.src); el.remove(); }
 }
 
 // Decode into the hidden buffer, then swap, so a half-loaded picture never shows.
@@ -263,6 +297,7 @@ async function swapIn(pair, frontIdx, blob) {
 async function showFull(blob) {
   const img = await swapIn(bufs, front, blob);
   front = 1 - front;
+  clearPatches(); // the new whole picture already includes them
   cropBufs.forEach((c) => c.classList.remove("shown"));
   const resized = frame.w !== img.naturalWidth || frame.h !== img.naturalHeight;
   if (resized) {
@@ -729,10 +764,11 @@ $("menuBtn").onclick = () => {
   $("follow").checked = settings.follow;
   $("adaptive").checked = settings.adaptive;
   $("cmdCtrl").checked = settings.cmdCtrl;
+  $("priority").checked = settings.priority;
   renderStats();
   dlg.showModal();
 };
-for (const id of ["quality", "fps", "res", "speed", "follow", "adaptive", "cmdCtrl"]) {
+for (const id of ["quality", "fps", "res", "speed", "follow", "adaptive", "cmdCtrl", "priority"]) {
   $(id).addEventListener("change", () => {
     const el = $(id);
     settings[id] = el.type === "checkbox" ? el.checked : (id === "res" ? el.value : +el.value);

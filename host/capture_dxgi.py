@@ -12,6 +12,8 @@ returns False/raises and the caller falls back to mss.
 import threading
 import time
 
+from changes import Tracker
+
 _lock = threading.Lock()
 _state = {"tried": False, "ok": False, "dxcam": None, "map": {}, "error": None}
 _outputs = {}  # (left, top, width, height) -> _Output
@@ -20,8 +22,7 @@ _outputs = {}  # (left, top, width, height) -> _Output
 class _Output:
     def __init__(self, cam):
         self.cam = cam
-        self.frame = None   # last full picture of this monitor (numpy RGB)
-        self.frame_id = 0   # bumps whenever Windows reports a new picture
+        self.changes = Tracker()  # latest BGRA picture + what changed recently
         self.last_check = 0.0
         self.failures = 0
 
@@ -63,17 +64,17 @@ def _output_for(mon):
         where = _state["map"].get(key)
         if where is None:
             return None
-        cam = _state["dxcam"].create(device_idx=where[0], output_idx=where[1], output_color="RGB",
+        cam = _state["dxcam"].create(device_idx=where[0], output_idx=where[1], output_color="BGRA",
                                      processor_backend="numpy", max_buffer_len=2)
         out = _outputs[key] = _Output(cam)
     return out
 
 
 def grab(mon):
-    """Return (rgb_array, frame_id) for one monitor, or None to fall back to mss.
+    """Return (bgra_array, frame_id, tracker) for one monitor, or None to fall back to mss.
 
     The array is shared and must not be modified. frame_id only changes when
-    the monitor's picture changed, so callers can skip re-encoding.
+    pixels changed, and tracker.since(frame_id) tells what changed after it.
     """
     if not available():
         return None
@@ -83,7 +84,7 @@ def grab(mon):
             return None
         now = time.monotonic()
         # Several sessions can ask in the same instant; one DXGI poll serves them all.
-        if now - out.last_check >= 0.004 or out.frame is None:
+        if now - out.last_check >= 0.004 or out.changes.frame is None:
             out.last_check = now
             try:
                 arr = out.cam.grab()
@@ -92,15 +93,16 @@ def grab(mon):
                 print(f"DXGI capture failed ({out.failures}/3): {e}")
                 return None
             if arr is not None:
-                out.frame = arr
-                out.frame_id += 1
                 out.failures = 0
-        if out.frame is None:
+                # Windows also reports frames where only the mouse moved; those don't count.
+                out.changes.update(arr)
+        frame = out.changes.frame
+        if frame is None:
             return None  # nothing presented yet: let mss take the first picture
-        if out.frame.shape[0] != mon["height"] or out.frame.shape[1] != mon["width"]:
-            out.frame = None  # resolution or rotation changed; mss until the next frame
+        if frame.shape[0] != mon["height"] or frame.shape[1] != mon["width"]:
+            out.changes = Tracker()  # resolution or rotation changed; mss until the next frame
             return None
-        return out.frame, out.frame_id
+        return frame, out.changes.frame_id, out.changes
 
 
 def reset():
