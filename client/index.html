@@ -99,6 +99,7 @@
             <option value="10">10 fps</option>
             <option value="20">20 fps</option>
             <option value="30">30 fps</option>
+            <option value="60">60 fps (fast Wi-Fi)</option>
           </select>
         </label>
         <label>Resolution
@@ -113,9 +114,11 @@
           <input id="speed" type="range" min="0.5" max="4" step="0.25">
         </label>
         <label class="row"><input id="follow" type="checkbox"> Switch monitor when the cursor moves to it</label>
+        <label class="row"><input id="cmdCtrl" type="checkbox"> ⌘ Command key works as Ctrl (⌘C copies, ⌘V pastes)</label>
         <div class="help">
           <b>Touch mode:</b> tap = click, long-press or two-finger tap = right-click, drag = drag, two-finger swipe = scroll, pinch = zoom.<br>
-          <b>Trackpad mode:</b> slide to move the pointer, tap = click, tap-then-drag = drag, two-finger tap = right-click.
+          <b>Trackpad mode:</b> slide to move the pointer, tap = click, tap-then-drag = drag, two-finger tap = right-click.<br>
+          <b>Magic Keyboard:</b> its trackpad points and clicks directly (two-finger click = right-click, two-finger swipe = scroll). Shortcuts like ⌘C, ⌘V, ⌘Z and ⌘S go to the PC as Ctrl. iPad keeps ⌘Tab and ⌘Space for itself, so use Alt+Tab in the ⌘ keys bar.
         </div>
         <div class="actions">
           <button type="button" id="fullscreenBtn">Full screen</button>

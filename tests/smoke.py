@@ -51,6 +51,15 @@ async def check():
                     print("frame bytes:", len(msg.data))
                     got_frame = True
             assert got_monitors and got_frame
+            backend = None
+            deadline = time.monotonic() + 5
+            while backend is None and time.monotonic() < deadline:
+                msg = await ws.receive(timeout=5)
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    data = json.loads(msg.data)
+                    if data["t"] == "stats" and data.get("capture"):
+                        backend = data["capture"]
+            print(f"::notice::screen capture used: {backend}")
             await ws.send_str(json.dumps({"t": "move", "x": 0.5, "y": 0.5}))
             await ws.send_str(json.dumps({"t": "config", "monitor": 0, "quality": 40}))
             msg = await ws.receive(timeout=10)
@@ -81,6 +90,8 @@ def main():
                 time.sleep(0.5)
             print(text[-2000:])
             assert "gui ok" in text, "window did not open"
+            cap = [line for line in text.splitlines() if line.startswith("capture:")]
+            print(f"::notice::exe {cap[-1] if cap else 'capture: (not logged yet)'}")
     finally:
         proc.terminate()
 
