@@ -118,7 +118,7 @@ function connect() {
   setStatus("Connecting…");
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(token)}`);
-  ws.binaryType = "blob";
+  ws.binaryType = "arraybuffer";
   wsOpened = false;
   ws.onopen = () => {
     wsOpened = true;
@@ -129,9 +129,10 @@ function connect() {
   };
   ws.onmessage = (ev) => {
     if (typeof ev.data === "string") onJson(JSON.parse(ev.data));
+    else if (isAudio(ev.data)) onAudio(ev.data);
     else {
       send({ t: "ack" }); // lets the host send the next frame (flow control)
-      onFrame(ev.data, nextCrop);
+      onFrame(new Blob([ev.data], { type: "image/jpeg" }), nextCrop);
     }
   };
   ws.onclose = () => {
@@ -167,7 +168,7 @@ function sendConfig(extra) {
   send(Object.assign({
     t: "config", quality: +settings.quality, fps: +settings.fps,
     maxWidth: maxWidth(), follow: settings.follow, monitor: currentMonitor, adaptive: settings.adaptive,
-    crop: sentCrop,
+    crop: sentCrop, audio: !!(settings.audio && audioCtx),
   }, extra || {}));
 }
 
@@ -190,6 +191,10 @@ function onJson(msg) {
   } else if (msg.t === "stats") {
     stats = msg;
     renderStats();
+  } else if (msg.t === "audio" && msg.error) {
+    setSound(false);
+    setStatus("Sound isn't available from this PC right now.");
+    setTimeout(() => setStatus(""), 4000);
   } else if (msg.t === "clip") {
     setPcClip(msg.text);
   }
@@ -225,7 +230,7 @@ function renderStats() {
   const el = $("stats");
   if (!el || !stats) return;
   const mbps = (stats.kbps / 1000).toFixed(1);
-  el.textContent = `Delay ${stats.rtt ?? "–"} ms · ${stats.fps} fps · ${mbps} Mbps · quality ${stats.quality}${stats.capture ? ` · ${stats.capture === "DXGI" ? "fast capture" : "basic capture"}` : ""}`;
+  el.textContent = `Delay ${stats.rtt ?? "–"} ms · ${stats.fps} fps · ${mbps} Mbps · quality ${stats.quality}${stats.cpu != null ? ` · PC CPU ${stats.cpu}%` : ""}${stats.capture ? ` · ${stats.capture === "DXGI" ? "fast capture" : "basic capture"}` : ""}`;
 }
 
 // ---------- Frames ----------
@@ -657,7 +662,7 @@ function onPhysicalKey(e) {
   return false;
 }
 document.addEventListener("keydown", (e) => {
-  if ($("remote").classList.contains("hidden") || $("settings").open || $("clipDlg").open) return;
+  if ($("remote").classList.contains("hidden") || $("settings").open || $("clipDlg").open || $("filesDlg").open) return;
   if (e.target === kbd) {
     // Typing into the hidden box covers the on-screen keyboard; shortcuts still go here.
     if (!(e.ctrlKey || e.metaKey || e.altKey)) return;
@@ -742,6 +747,164 @@ $("fullscreenBtn").onclick = () => {
 };
 $("logoutBtn").onclick = () => { dlg.close(); store.del("token"); token = null; showLogin(); };
 
+// ---------- Sound from the PC ----------
+// The host sends "AU" + 20 ms of 16-bit stereo PCM. Packets are queued slightly ahead
+// of time so small Wi-Fi hiccups don't cause gaps.
+const AUDIO_RATE = 32000, AUDIO_AHEAD = 0.08;
+let audioCtx = null, playHead = 0;
+function isAudio(buf) {
+  const b = new Uint8Array(buf, 0, 2);
+  return b[0] === 0x41 && b[1] === 0x55; // "AU" (pictures start with 0xFF 0xD8)
+}
+function onAudio(buf) {
+  if (!audioCtx || !settings.audio) return;
+  const pcm = new Int16Array(buf, 2);
+  const n = pcm.length >> 1;
+  if (!n) return;
+  const ab = audioCtx.createBuffer(2, n, AUDIO_RATE);
+  const left = ab.getChannelData(0), right = ab.getChannelData(1);
+  for (let i = 0; i < n; i++) { left[i] = pcm[2 * i] / 32768; right[i] = pcm[2 * i + 1] / 32768; }
+  const now = audioCtx.currentTime;
+  // Too close (would gap) or drifted too far behind: start fresh a little ahead.
+  if (playHead < now + 0.01 || playHead > now + 0.4) playHead = now + AUDIO_AHEAD;
+  const src = audioCtx.createBufferSource();
+  src.buffer = ab;
+  src.connect(audioCtx.destination);
+  src.start(playHead);
+  playHead += ab.duration;
+}
+function ensureAudio() {
+  // Browsers only allow sound to start from a tap, so this runs inside one.
+  try {
+    if (navigator.audioSession) navigator.audioSession.type = "playback"; // play even with the iPhone silent switch on
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state !== "running") audioCtx.resume();
+    return true;
+  } catch { return false; }
+}
+function renderSound() {
+  const on = !!(settings.audio && audioCtx);
+  $("soundBtn").textContent = on ? "🔊" : "🔇";
+  $("soundBtn").classList.toggle("active", on);
+}
+function setSound(on) {
+  settings.audio = on && ensureAudio();
+  store.set("settings", settings);
+  if (!settings.audio && audioCtx) audioCtx.suspend();
+  send({ t: "config", audio: !!settings.audio });
+  renderSound();
+}
+$("soundBtn").onclick = () => setSound(!(settings.audio && audioCtx));
+// Sound was on last time: turn it back on with the first tap anywhere.
+document.addEventListener("pointerdown", () => {
+  if (settings.audio && !audioCtx && !$("remote").classList.contains("hidden") && ensureAudio()) {
+    send({ t: "config", audio: true });
+    renderSound();
+  }
+}, true);
+
+// ---------- Files ----------
+const filesDlg = $("filesDlg");
+let filesPath = store.get("filesPath", ""); // "" = the list of places (Desktop, Documents, ...)
+let filesParent = null;
+function filesMsg(text) { $("filesMsg").textContent = text; }
+function fmtSize(n) {
+  if (n == null) return "";
+  if (n < 1024) return `${n} B`;
+  const u = ["KB", "MB", "GB", "TB"];
+  let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+  return `${n < 10 ? n.toFixed(1) : Math.round(n)} ${u[i]}`;
+}
+function fileRow(icon, name, extra) {
+  const el = document.createElement(extra && extra.href ? "a" : "button");
+  el.className = "fileRow";
+  if (el.tagName === "BUTTON") el.type = "button";
+  const i = document.createElement("span"); i.textContent = icon;
+  const n = document.createElement("span"); n.className = "name"; n.textContent = name;
+  el.append(i, n);
+  if (extra && extra.size != null) {
+    const z = document.createElement("span"); z.className = "size"; z.textContent = fmtSize(extra.size); el.append(z);
+  }
+  if (extra && extra.href) { el.href = extra.href; el.setAttribute("download", name); }
+  return el;
+}
+function joinPath(dir, name) {
+  const sep = dir.includes("\\") || /^[A-Za-z]:/.test(dir) ? "\\" : "/";
+  return dir.endsWith(sep) ? dir + name : dir + sep + name;
+}
+async function loadFiles(path) {
+  filesMsg("Loading…");
+  let data;
+  try {
+    const r = await fetch(`api/files/list?path=${encodeURIComponent(path)}`, { headers: { "X-Token": token || "" }, cache: "no-store" });
+    data = await r.json();
+    if (!r.ok) throw new Error(data.error || r.statusText);
+  } catch (e) {
+    filesMsg(`Couldn't open that folder. ${e.message || ""}`);
+    if (path) return loadFiles("");
+    return;
+  }
+  filesPath = data.path; filesParent = data.parent;
+  store.set("filesPath", filesPath);
+  $("filesPath").textContent = filesPath ? `\u200E${filesPath}\u200E` : "Places"; // keep the end of long paths visible
+  $("filesUp").disabled = !filesPath;
+  $("filesUpload").textContent = filesPath ? "Send files to this folder" : "Send files to Downloads";
+  const list = $("filesList");
+  list.textContent = "";
+  if (!filesPath) {
+    for (const p of data.places) {
+      const row = fileRow(p.name.startsWith("Drive") ? "💽" : "📁", p.name);
+      row.onclick = () => loadFiles(p.path);
+      list.append(row);
+    }
+  } else {
+    for (const e of data.entries) {
+      if (e.dir) {
+        const row = fileRow("📁", e.name);
+        row.onclick = () => loadFiles(joinPath(filesPath, e.name));
+        list.append(row);
+      } else {
+        const href = `api/files/get?path=${encodeURIComponent(joinPath(filesPath, e.name))}&token=${encodeURIComponent(token || "")}`;
+        list.append(fileRow("📄", e.name, { size: e.size, href }));
+      }
+    }
+    if (!data.entries.length) {
+      const empty = document.createElement("div"); empty.className = "filesEmpty"; empty.textContent = "This folder is empty.";
+      list.append(empty);
+    }
+  }
+  filesMsg(filesPath ? "Tap a file to save it on this device." : "");
+}
+$("filesBtn").onclick = () => { filesDlg.showModal(); loadFiles(filesPath); };
+$("filesUp").onclick = () => loadFiles(filesParent || "");
+$("filesUpload").onclick = () => $("filesInput").click();
+$("filesInput").onchange = () => {
+  const picked = [...$("filesInput").files];
+  $("filesInput").value = "";
+  if (!picked.length) return;
+  const form = new FormData();
+  for (const f of picked) form.append("file", f, f.name);
+  const total = picked.reduce((a, f) => a + f.size, 0);
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", `api/files/upload?dir=${encodeURIComponent(filesPath)}`);
+  xhr.setRequestHeader("X-Token", token || "");
+  xhr.upload.onprogress = (e) => {
+    const pct = e.lengthComputable ? Math.round((e.loaded / e.total) * 100) : null;
+    filesMsg(`Sending ${picked.length === 1 ? picked[0].name : picked.length + " files"} (${fmtSize(total)})… ${pct != null ? pct + "%" : ""}`);
+  };
+  xhr.onload = () => {
+    let data = {};
+    try { data = JSON.parse(xhr.responseText); } catch {}
+    if (xhr.status === 200) {
+      const where = data.dir || "the PC";
+      loadFiles(filesPath).then(() => filesMsg(`Sent ${data.saved.length} file${data.saved.length === 1 ? "" : "s"} to ${where}.`));
+    } else filesMsg(data.error || `Upload failed (${xhr.status}).`);
+  };
+  xhr.onerror = () => filesMsg("Upload failed. Check the connection and try again.");
+  xhr.send(form);
+};
+
 // ---------- Clipboard ----------
 let pcClip = null;
 const clipDlg = $("clipDlg");
@@ -809,5 +972,6 @@ document.addEventListener("visibilitychange", () => {
 
 // ---------- Boot ----------
 renderMode();
+renderSound();
 $("remember").checked = store.get("remember", false);
 if (token) showRemote(); else showLogin();

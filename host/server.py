@@ -13,6 +13,7 @@ import hmac
 import io
 import ipaddress
 import json
+import math
 import os
 import secrets
 import socket
@@ -43,8 +44,10 @@ from aiohttp import WSMsgType, web
 from PIL import Image
 from pynput import keyboard, mouse
 
+import audio
 import capture_dxgi
 import clipboard
+import files
 
 if getattr(sys, "frozen", False):  # PyInstaller bundle
     CLIENT_DIR = Path(sys._MEIPASS) / "client"
@@ -100,6 +103,39 @@ def resolve_key(name):
     if len(name) == 1:
         return keyboard.KeyCode.from_char(name)
     raise ValueError(f"unknown key {name!r}")
+
+
+def shrink(img, max_width):
+    """Make a picture fit max_width cheaply.
+
+    A smooth resize to an arbitrary width costs ~4x more CPU than the JPEG
+    encode itself (2560 -> 1920: ~37 ms vs ~10 ms). Halving/thirding with
+    Image.reduce averages whole pixel blocks and takes ~5 ms, and pinch-zoom
+    fetches full-resolution detail anyway, so prefer whole-number steps.
+    """
+    ratio = img.width / max_width
+    if ratio < 1.5:
+        return img  # e.g. 2560 for a 1920 screen: send it sharp rather than pay for a resize
+    return img.reduce(max(2, math.floor(ratio + 0.5)))
+
+
+class CpuMeter:
+    """This process's CPU use, as % of the whole PC (like Task Manager)."""
+
+    def __init__(self):
+        self.last = (time.monotonic(), time.process_time())
+        self.value = 0
+
+    def percent(self):
+        now = (time.monotonic(), time.process_time())
+        wall, cpu = now[0] - self.last[0], now[1] - self.last[1]
+        if wall >= 0.5:
+            self.value = round(100 * cpu / wall / (os.cpu_count() or 1))
+            self.last = now
+        return self.value
+
+
+cpu_meter = CpuMeter()
 
 
 def list_monitors():
@@ -233,6 +269,8 @@ class Session:
         self.sent_bytes = 0
         self.backend = None    # "DXGI" (fast) or "GDI" (fallback), for the stats line
         self.clip_text = None  # last clipboard text the phone and PC agreed on
+        self.audio = None      # audio.Listener while sound is on
+        self.audio_error_sent = False
 
     def mon(self):
         idx = self.monitor if self.monitor < len(self.mons) else 0
@@ -297,9 +335,7 @@ class Session:
                 return None, checksum, None
             img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX")
             self.backend = "GDI"
-        if img.width > self.max_width:
-            h = round(img.height * self.max_width / img.width)
-            img = img.resize((self.max_width, h), Image.BILINEAR, reducing_gap=2.0)
+        img = shrink(img, self.max_width)
         buf = io.BytesIO()
         img.save(buf, "JPEG", quality=self.cur_quality if self.adaptive else self.quality, optimize=False)
         return buf.getvalue(), checksum, crop
@@ -383,6 +419,7 @@ class Session:
                 "kbps": round(self.sent_bytes * 8 / 1000),
                 "quality": self.cur_quality if self.adaptive else self.quality,
                 "capture": self.backend,
+                "cpu": cpu_meter.percent(),
             })
             self.sent_frames = self.sent_bytes = 0
 
@@ -407,6 +444,34 @@ class Session:
                 await asyncio.sleep(0.5)
         finally:
             pool.shutdown(wait=False)
+
+    def set_audio(self, on):
+        if on and self.audio is None:
+            self.audio = audio.subscribe(asyncio.get_running_loop())
+            self.audio_error_sent = False
+        elif not on and self.audio is not None:
+            audio.unsubscribe(self.audio)
+            self.audio = None
+
+    async def audio_loop(self):
+        """Forward PC sound packets to this device while sound is on."""
+        try:
+            while not self.ws.closed:
+                listener = self.audio
+                if listener is None:
+                    await asyncio.sleep(0.2)
+                    continue
+                try:
+                    packet = await asyncio.wait_for(listener.queue.get(), timeout=2)
+                except asyncio.TimeoutError:
+                    if audio.last_error and not self.audio_error_sent:
+                        self.audio_error_sent = True
+                        await self.send_json({"t": "audio", "error": audio.last_error})
+                    continue
+                if listener is self.audio:
+                    await self.ws.send_bytes(packet)
+        finally:
+            self.set_audio(False)
 
     def set_clipboard(self, text, paste=False):
         text = str(text)[:clipboard.MAX_CHARS]
@@ -474,6 +539,8 @@ class Session:
                 self.follow = bool(msg["follow"])
             if "crop" in msg:
                 self.crop = valid_crop(msg["crop"])
+            if "audio" in msg:
+                self.set_audio(bool(msg["audio"]))
             self.force = True
             return True
         elif t == "refresh":
@@ -515,7 +582,7 @@ def make_app(auth, status=None):
         peer = request.remote
         print(f"client connected: {peer}")
         status.clients.append(peer)
-        tasks = [asyncio.create_task(c) for c in (sess.frame_loop(), sess.cursor_loop(), sess.stats_loop(), sess.clip_loop())]
+        tasks = [asyncio.create_task(c) for c in (sess.frame_loop(), sess.cursor_loop(), sess.stats_loop(), sess.clip_loop(), sess.audio_loop())]
         try:
             async for m in ws:
                 if m.type != WSMsgType.TEXT:
@@ -545,6 +612,7 @@ def make_app(auth, status=None):
     app.router.add_post("/api/login", login)
     app.router.add_get("/api/ping", ping)
     app.router.add_get("/ws", ws_handler)
+    files.add_routes(app, auth)
     app.router.add_static("/", CLIENT_DIR)
     return app
 
@@ -712,6 +780,19 @@ class Host:
                         sock.context = ts_ctx
 
                 self.ssl_ctx.sni_callback = pick
+
+                def renew():
+                    # Tailscale certificates last 90 days; `tailscale cert` renews when due.
+                    while True:
+                        time.sleep(24 * 3600)
+                        again = tailscale_cert()
+                        if again:
+                            try:
+                                ts_ctx.load_cert_chain(again[1], again[2])  # new connections use it
+                            except Exception as e:
+                                print(f"Tailscale certificate reload failed: {e}")
+
+                threading.Thread(target=renew, daemon=True, name="ts-cert").start()
         self.scheme = "https" if self.ssl_ctx else "http"
         self.auth = Auth(self.pin, None if args.no_persist else data_dir() / "devices.json")
         self.status = Status()
@@ -810,6 +891,11 @@ def main():
         def warm_up():
             capture_dxgi.available()
             print(f"capture: {capture_dxgi.status()}")
+            try:
+                import soundcard  # noqa: F401  (loaded early so turning sound on is instant)
+                print("sound: ready")
+            except Exception as e:
+                print(f"sound: unavailable ({type(e).__name__}: {e})")
         threading.Thread(target=warm_up, daemon=True).start()
     host = Host(args)
     if args.headless:

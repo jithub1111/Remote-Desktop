@@ -36,6 +36,8 @@
       <button id="modeBtn" class="tb" title="Switch between touch and trackpad mode">Touch</button>
       <button id="kbdBtn" class="tb" title="Keyboard" aria-label="Keyboard">⌨</button>
       <button id="keysBtn" class="tb" title="Special keys" aria-label="Special keys">⌘</button>
+      <button id="soundBtn" class="tb" title="Play the PC's sound on this device" aria-label="Sound">🔇</button>
+      <button id="filesBtn" class="tb" title="Send files between this device and the PC" aria-label="Files">📁</button>
       <button id="clipBtn" class="tb" title="Copy and paste between this device and the PC" aria-label="Clipboard">📋</button>
       <button id="fitBtn" class="tb" title="Reset zoom" aria-label="Reset zoom">⤢</button>
       <button id="menuBtn" class="tb" title="Settings" aria-label="Settings">⋯</button>
@@ -124,6 +126,23 @@
           <button type="button" id="fullscreenBtn">Full screen</button>
           <button type="button" id="logoutBtn">Disconnect</button>
           <button value="close" class="primary">Done</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="filesDlg">
+      <form method="dialog">
+        <h2>Files on the PC</h2>
+        <div class="filesBar">
+          <button type="button" id="filesUp" title="Up one folder">↑ Up</button>
+          <span id="filesPath" class="filesPath">Places</span>
+        </div>
+        <div id="filesList" class="filesList" role="list"></div>
+        <p id="filesMsg" class="help" role="status"></p>
+        <input id="filesInput" type="file" multiple hidden>
+        <div class="actions">
+          <button type="button" id="filesUpload" class="primary">Send files to this folder</button>
+          <button value="close">Done</button>
         </div>
       </form>
     </dialog>

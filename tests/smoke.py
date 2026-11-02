@@ -29,6 +29,30 @@ async def check():
             assert r.status == 200
         async with s.post(f"http://127.0.0.1:{PORT}/api/login", json={"pin": PIN}) as r:
             token = (await r.json())["token"]
+    # Files: list places, upload into a temp folder, download it back
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        async with aiohttp.ClientSession(headers={"X-Token": token}) as s:
+            async with s.get(f"http://127.0.0.1:{PORT}/api/files/list") as r:
+                assert r.status == 200 and (await r.json())["places"], r.status
+            form = aiohttp.FormData()
+            form.add_field("file", "smoke ✓".encode(), filename="smoke test.txt")
+            async with s.post(f"http://127.0.0.1:{PORT}/api/files/upload", params={"dir": tmp}, data=form) as r:
+                saved = (await r.json())["saved"]
+                assert r.status == 200 and saved[0]["name"] == "smoke test.txt", saved
+            async with s.get(f"http://127.0.0.1:{PORT}/api/files/get",
+                             params={"path": str(Path(tmp) / "smoke test.txt")}) as r:
+                assert (await r.read()).decode() == "smoke ✓"
+        # The host must let go of the file once the download is done (Windows locks open files).
+        target = Path(tmp) / "smoke test.txt"
+        for _ in range(40):
+            try:
+                target.unlink()
+                break
+            except PermissionError:
+                await asyncio.sleep(0.05)
+        assert not target.exists(), "host kept the downloaded file open"
+        print("files ok")
     except_ok = False
     async with aiohttp.ClientSession() as s:
         try:
@@ -90,8 +114,9 @@ def main():
                 time.sleep(0.5)
             print(text[-2000:])
             assert "gui ok" in text, "window did not open"
-            cap = [line for line in text.splitlines() if line.startswith("capture:")]
-            print(f"::notice::exe {cap[-1] if cap else 'capture: (not logged yet)'}")
+            for key in ("capture:", "sound:"):
+                lines = [line for line in text.splitlines() if line.startswith(key)]
+                print(f"::notice::exe {lines[-1] if lines else key + ' (not logged yet)'}")
     finally:
         proc.terminate()
 
