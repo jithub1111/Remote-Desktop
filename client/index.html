@@ -36,6 +36,7 @@
       <button id="modeBtn" class="tb" title="Switch between touch and trackpad mode">Touch</button>
       <button id="kbdBtn" class="tb" title="Keyboard" aria-label="Keyboard">⌨</button>
       <button id="keysBtn" class="tb" title="Special keys" aria-label="Special keys">⌘</button>
+      <button id="clipBtn" class="tb" title="Copy and paste between this device and the PC" aria-label="Clipboard">📋</button>
       <button id="fitBtn" class="tb" title="Reset zoom" aria-label="Reset zoom">⤢</button>
       <button id="menuBtn" class="tb" title="Settings" aria-label="Settings">⋯</button>
     </header>
@@ -121,6 +122,24 @@
           <button type="button" id="logoutBtn">Disconnect</button>
           <button value="close" class="primary">Done</button>
         </div>
+      </form>
+    </dialog>
+
+    <dialog id="clipDlg">
+      <form method="dialog">
+        <h2>Copy and paste</h2>
+        <p class="clipLabel">Copied on the PC</p>
+        <pre id="pcClip" class="clipText muted">Nothing copied on the PC yet. Copy something there (Ctrl+C) and it shows up here.</pre>
+        <div class="actions"><button type="button" id="clipToDevice" disabled>Copy to this device</button></div>
+        <p class="clipLabel">Send to the PC</p>
+        <textarea id="clipOut" class="clipText" rows="4" placeholder="Paste or type text here" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+        <div class="actions">
+          <button type="button" id="clipFromDevice">Paste from this device</button>
+          <button type="button" id="clipSend">Send to PC clipboard</button>
+          <button type="button" id="clipSendPaste" class="primary">Send and paste</button>
+        </div>
+        <p id="clipMsg" class="help" role="status"></p>
+        <div class="actions"><button value="close">Done</button></div>
       </form>
     </dialog>
   </section>

@@ -108,3 +108,17 @@ dialog select { background: var(--panel-2); color: var(--text); border: 0; borde
 .actions .remember { display: flex; gap: 8px; align-items: center; justify-content: center; color: var(--muted); font-size: 14px; }
 .primary { background: var(--accent); }
 .stats { margin: -6px 0 8px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* Clipboard */
+.clipLabel { margin: 10px 0 6px; font-weight: 600; }
+.clipText {
+  display: block; width: 100%; margin: 0 0 8px; padding: 8px; border-radius: 8px; border: 1px solid var(--panel-2);
+  background: var(--bg); color: var(--text); font: 14px/1.4 ui-monospace, Menlo, Consolas, monospace;
+  max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; -webkit-user-select: text; user-select: text;
+}
+textarea.clipText { resize: vertical; font-size: 16px; /* no iOS zoom */ }
+#clipBtn { position: relative; }
+#clipBtn.new::after {
+  content: ""; position: absolute; top: 5px; right: 5px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
+}
+#clipMsg { min-height: 1.2em; margin: 6px 0; }

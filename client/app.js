@@ -183,6 +183,8 @@ function onJson(msg) {
   } else if (msg.t === "stats") {
     stats = msg;
     renderStats();
+  } else if (msg.t === "clip") {
+    setPcClip(msg.text);
   }
 }
 
@@ -602,7 +604,7 @@ kbd.addEventListener("keydown", (e) => {
 
 // Physical keyboard when the page itself has focus (laptop / iPad keyboard)
 document.addEventListener("keydown", (e) => {
-  if ($("remote").classList.contains("hidden") || e.target === kbd || $("settings").open) return;
+  if ($("remote").classList.contains("hidden") || e.target === kbd || $("settings").open || $("clipDlg").open) return;
   const named = KEY_MAP[e.key] || (/^F\d{1,2}$/.test(e.key) ? e.key.toLowerCase() : null);
   const m = [];
   if (e.ctrlKey) m.push("ctrl");
@@ -693,6 +695,57 @@ $("fullscreenBtn").onclick = () => {
   else (el.requestFullscreen || el.webkitRequestFullscreen || (() => {})).call(el);
 };
 $("logoutBtn").onclick = () => { dlg.close(); store.del("token"); token = null; showLogin(); };
+
+// ---------- Clipboard ----------
+let pcClip = null;
+const clipDlg = $("clipDlg");
+function clipMsg(text) { $("clipMsg").textContent = text; }
+function setPcClip(text) {
+  pcClip = text;
+  const el = $("pcClip");
+  el.textContent = text;
+  el.classList.remove("muted");
+  $("clipToDevice").disabled = false;
+  if (!clipDlg.open) $("clipBtn").classList.add("new");
+}
+$("clipBtn").onclick = () => {
+  $("clipBtn").classList.remove("new");
+  clipMsg("");
+  clipDlg.showModal();
+};
+async function copyToDevice(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch {}
+  // Older browsers: copy from a temporary text box.
+  const t = document.createElement("textarea");
+  t.value = text; t.setAttribute("readonly", ""); t.style.position = "fixed"; t.style.opacity = "0";
+  document.body.appendChild(t); t.select(); t.setSelectionRange(0, text.length);
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch {}
+  t.remove();
+  return ok;
+}
+$("clipToDevice").onclick = async () => {
+  if (pcClip == null) return;
+  clipMsg((await copyToDevice(pcClip)) ? "Copied. You can paste it in any app on this device." : "Couldn't copy automatically. Select the text above and copy it.");
+};
+$("clipFromDevice").onclick = async () => {
+  try {
+    const text = await navigator.clipboard.readText();
+    if (text) { $("clipOut").value = text; clipMsg(""); } else clipMsg("This device's clipboard is empty.");
+  } catch {
+    $("clipOut").focus();
+    clipMsg("Tap and hold in the box, then choose Paste.");
+  }
+};
+function sendClip(paste) {
+  const text = $("clipOut").value;
+  if (!text) { clipMsg("Type or paste some text first."); return; }
+  send({ t: "clip", text, paste });
+  if (paste) clipDlg.close();
+  else clipMsg("Sent. Press Ctrl+V on the PC to paste it.");
+}
+$("clipSend").onclick = () => sendClip(false);
+$("clipSendPaste").onclick = () => sendClip(true);
 
 window.addEventListener("resize", () => setTimeout(resetView, 50));
 if (window.visualViewport) window.visualViewport.addEventListener("resize", () => setTimeout(resetView, 50));
