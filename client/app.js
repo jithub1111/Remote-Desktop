@@ -23,10 +23,17 @@ let sentCrop = null, cropTimer = null;
 const frame = { w: 0, h: 0 };
 const cursorEl = $("cursor"), statusEl = $("status");
 
+const savedSettings = store.get("settings", {});
 const settings = Object.assign(
-  { quality: 60, fps: 20, res: "auto", speed: 1, follow: false, mode: "touch", adaptive: true },
-  store.get("settings", {})
+  { quality: 60, fps: 30, res: "auto", speed: 1, follow: false, mode: "touch", adaptive: true, cmdCtrl: true },
+  savedSettings
 );
+if (savedSettings.v !== 2) {
+  // The host captures much faster now, so move the old default of 20 fps up to 30.
+  if (+settings.fps === 20) settings.fps = 30;
+  settings.v = 2;
+  store.set("settings", settings);
+}
 
 let token = store.get("token", null);
 let ws = null, wsOpened = false, reconnectDelay = 500, reconnectTimer = null;
@@ -218,7 +225,7 @@ function renderStats() {
   const el = $("stats");
   if (!el || !stats) return;
   const mbps = (stats.kbps / 1000).toFixed(1);
-  el.textContent = `Delay ${stats.rtt ?? "–"} ms · ${stats.fps} fps · ${mbps} Mbps · quality ${stats.quality}`;
+  el.textContent = `Delay ${stats.rtt ?? "–"} ms · ${stats.fps} fps · ${mbps} Mbps · quality ${stats.quality}${stats.capture ? ` · ${stats.capture === "DXGI" ? "fast capture" : "basic capture"}` : ""}`;
 }
 
 // ---------- Frames ----------
@@ -393,11 +400,17 @@ stage.addEventListener("contextmenu", (e) => e.preventDefault());
 stage.addEventListener("wheel", (e) => {
   e.preventDefault();
   if (e.ctrlKey) { const p = local(e); zoomAt(p.x, p.y, e.deltaY < 0 ? 1.1 : 1 / 1.1); return; }
-  wheelAcc += e.deltaY;
-  const notches = Math.trunc(wheelAcc / 100);
-  if (notches) { wheelAcc -= notches * 100; send({ t: "scroll", dy: -notches }); }
+  const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1; // lines / pages -> pixels
+  wheelAcc.y += e.deltaY * unit;
+  wheelAcc.x += e.deltaX * unit;
+  const ny = Math.trunc(wheelAcc.y / WHEEL_STEP), nx = Math.trunc(wheelAcc.x / WHEEL_STEP);
+  if (ny || nx) {
+    wheelAcc.y -= ny * WHEEL_STEP; wheelAcc.x -= nx * WHEEL_STEP;
+    send({ t: "scroll", dy: -ny, dx: nx });
+  }
 }, { passive: false });
-let wheelAcc = 0;
+const WHEEL_STEP = 60; // trackpad pixels per scroll step on the PC
+const wheelAcc = { x: 0, y: 0 };
 
 // ---------- Input: touch gestures ----------
 const TAP_MS = 250, TAP_SLOP = 10, LONG_PRESS_MS = 550;
@@ -598,26 +611,58 @@ const KEY_MAP = {
   Home: "home", End: "end", PageUp: "pageup", PageDown: "pagedown",
 };
 kbd.addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return; // shortcuts: handled by the document listener
   const k = KEY_MAP[e.key];
   if (k && !e.isComposing) { e.preventDefault(); sendKey(k); }
 });
 
-// Physical keyboard when the page itself has focus (laptop / iPad keyboard)
-document.addEventListener("keydown", (e) => {
-  if ($("remote").classList.contains("hidden") || e.target === kbd || $("settings").open || $("clipDlg").open) return;
+// Physical keyboard (iPad Magic Keyboard, Bluetooth keyboard, laptop)
+const CODE_KEYS = {
+  Space: "space", Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]", Backslash: "\\",
+  Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/", Backquote: "`",
+};
+// The key itself, ignoring what Option/Shift turned it into (Option+C is "ç" on a Mac layout).
+function baseKey(e) {
+  const c = e.code || "";
+  if (/^Key[A-Z]$/.test(c)) return c.slice(3).toLowerCase();
+  if (/^Digit\d$/.test(c)) return c.slice(5);
+  if (CODE_KEYS[c]) return CODE_KEYS[c];
+  return e.key.length === 1 ? e.key.toLowerCase() : null;
+}
+function onPhysicalKey(e) {
+  if (e.isComposing || ["Shift", "Control", "Alt", "Meta", "CapsLock"].includes(e.key)) return false;
   const named = KEY_MAP[e.key] || (/^F\d{1,2}$/.test(e.key) ? e.key.toLowerCase() : null);
   const m = [];
   if (e.ctrlKey) m.push("ctrl");
   if (e.altKey) m.push("alt");
-  if (e.metaKey) m.push("win");
+  // On Apple keyboards ⌘ sits where Ctrl does on a PC, so ⌘C / ⌘V / ⌘Z do what you expect.
+  if (e.metaKey) m.push(settings.cmdCtrl ? "ctrl" : "win");
+  const held = [...new Set(m)];
   if (named) {
-    if (e.shiftKey) m.push("shift");
-    e.preventDefault();
-    send(m.length ? { t: "combo", keys: [...m, named] } : { t: "key", key: named });
-  } else if (e.key.length === 1) {
-    e.preventDefault();
-    send(m.length ? { t: "combo", keys: [...m, e.key.toLowerCase()] } : { t: "text", text: e.key });
+    if (e.shiftKey) held.push("shift");
+    send(held.length ? { t: "combo", keys: [...held, named] } : { t: "key", key: named });
+    return true;
   }
+  if (held.length) {
+    const k = baseKey(e);
+    if (!k) return false;
+    if (e.shiftKey) held.push("shift");
+    send({ t: "combo", keys: [...held, k] });
+    return true;
+  }
+  if (e.key.length === 1) {
+    send(e.key === " " ? { t: "key", key: "space" } : { t: "text", text: e.key });
+    return true;
+  }
+  return false;
+}
+document.addEventListener("keydown", (e) => {
+  if ($("remote").classList.contains("hidden") || $("settings").open || $("clipDlg").open) return;
+  if (e.target === kbd) {
+    // Typing into the hidden box covers the on-screen keyboard; shortcuts still go here.
+    if (!(e.ctrlKey || e.metaKey || e.altKey)) return;
+  }
+  if (onPhysicalKey(e)) e.preventDefault();
 });
 
 // ---------- Special keys bar ----------
@@ -678,10 +723,11 @@ $("menuBtn").onclick = () => {
   $("speed").value = settings.speed;
   $("follow").checked = settings.follow;
   $("adaptive").checked = settings.adaptive;
+  $("cmdCtrl").checked = settings.cmdCtrl;
   renderStats();
   dlg.showModal();
 };
-for (const id of ["quality", "fps", "res", "speed", "follow", "adaptive"]) {
+for (const id of ["quality", "fps", "res", "speed", "follow", "adaptive", "cmdCtrl"]) {
   $(id).addEventListener("change", () => {
     const el = $(id);
     settings[id] = el.type === "checkbox" ? el.checked : (id === "res" ? el.value : +el.value);

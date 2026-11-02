@@ -43,6 +43,7 @@ from aiohttp import WSMsgType, web
 from PIL import Image
 from pynput import keyboard, mouse
 
+import capture_dxgi
 import clipboard
 
 if getattr(sys, "frozen", False):  # PyInstaller bundle
@@ -230,6 +231,7 @@ class Session:
         self.rtt = None    # smoothed frame round trip, seconds
         self.sent_frames = 0
         self.sent_bytes = 0
+        self.backend = None    # "DXGI" (fast) or "GDI" (fallback), for the stats line
         self.clip_text = None  # last clipboard text the phone and PC agreed on
 
     def mon(self):
@@ -275,11 +277,26 @@ class Session:
             crop = [x0 / m["width"], y0 / m["height"], x1 / m["width"], y1 / m["height"]]
         else:
             region = {"left": m["left"], "top": m["top"], "width": m["width"], "height": m["height"]}
-        shot = sct.grab(region)
-        checksum = zlib.adler32(shot.bgra) ^ hash(tuple(crop or ()))  # skip unchanged frames
-        if checksum == last_sum and not self.force:
-            return None, checksum, None
-        img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        img = None
+        if sys.platform == "win32" and self.monitor != 0:
+            got = capture_dxgi.grab(m)
+            if got is not None:
+                arr, frame_id = got
+                checksum = (frame_id, tuple(crop or ()))  # Windows says whether anything changed
+                if checksum == last_sum and not self.force:
+                    return None, checksum, None
+                if crop:
+                    arr = arr[region["top"] - m["top"]:region["top"] - m["top"] + region["height"],
+                              region["left"] - m["left"]:region["left"] - m["left"] + region["width"]]
+                img = Image.fromarray(arr)
+                self.backend = "DXGI"
+        if img is None:
+            shot = sct.grab(region)
+            checksum = zlib.adler32(shot.bgra) ^ hash(tuple(crop or ()))  # skip unchanged frames
+            if checksum == last_sum and not self.force:
+                return None, checksum, None
+            img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            self.backend = "GDI"
         if img.width > self.max_width:
             h = round(img.height * self.max_width / img.width)
             img = img.resize((self.max_width, h), Image.BILINEAR, reducing_gap=2.0)
@@ -365,6 +382,7 @@ class Session:
                 "fps": self.sent_frames,
                 "kbps": round(self.sent_bytes * 8 / 1000),
                 "quality": self.cur_quality if self.adaptive else self.quality,
+                "capture": self.backend,
             })
             self.sent_frames = self.sent_bytes = 0
 
@@ -787,6 +805,12 @@ def main():
         log = open(data_dir() / "host.log", "a", buffering=1, encoding="utf-8")
         sys.stdout = sys.stderr = log
     args = parse_args()
+    if sys.platform == "win32":
+        # Load the fast (DXGI) capture in the background so the first picture isn't delayed.
+        def warm_up():
+            capture_dxgi.available()
+            print(f"capture: {capture_dxgi.status()}")
+        threading.Thread(target=warm_up, daemon=True).start()
     host = Host(args)
     if args.headless:
         host.print_banner()
