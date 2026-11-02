@@ -7,6 +7,7 @@ Run:  python server.py [--port 8443] [--pin 123456] [--headless] [--no-tls] [--c
 """
 import argparse
 import asyncio
+import collections
 import hashlib
 import hmac
 import io
@@ -183,18 +184,36 @@ class Status:
         self.clients = []
 
 
+MAX_INFLIGHT = 2  # frames sent but not yet acknowledged by the phone
+MIN_QUALITY = 25
+
+
 class Session:
-    """One connected client: its view settings and the frame loop."""
+    """One connected client: its view settings, the frame loop and the cursor loop.
+
+    Frames are flow-controlled: the phone acknowledges each frame, and a new one is
+    captured only while fewer than MAX_INFLIGHT are unacknowledged. Without this, a slow
+    link (mobile data, Tailscale relay) queues seconds of old frames in the network."""
 
     def __init__(self, ws):
         self.ws = ws
         self.monitor = 1
         self.fps = 20
-        self.quality = 60
+        self.quality = 60          # ceiling chosen by the user
+        self.cur_quality = 60      # what adaptive mode is using now
+        self.adaptive = True
         self.max_width = 1920
         self.follow = False  # switch monitor automatically when the cursor leaves it
         self.force = True
         self.mons = list_monitors()
+        self.inflight = collections.deque()  # send times of unacknowledged frames
+        self.can_send = asyncio.Event()
+        self.can_send.set()
+        self.cursor_kick = asyncio.Event()
+        self.last_seq = 0  # last relative-move sequence number applied
+        self.rtt = None    # smoothed frame round trip, seconds
+        self.sent_frames = 0
+        self.sent_bytes = 0
 
     def mon(self):
         idx = self.monitor if self.monitor < len(self.mons) else 0
@@ -223,7 +242,7 @@ class Session:
     async def hello(self):
         await self.send_json({"t": "monitors", "monitors": self.mons, "current": self.monitor})
 
-    def grab(self, last_crc):
+    def grab(self, last_sum):
         # mss keeps OS handles that are bound to the thread that created them, so each
         # session gets one dedicated capture thread that owns its mss instance.
         sct = getattr(_tls, "sct", None)
@@ -231,51 +250,94 @@ class Session:
             sct = _tls.sct = new_mss()
         m = self.mon()
         shot = sct.grab({"left": m["left"], "top": m["top"], "width": m["width"], "height": m["height"]})
-        crc = zlib.crc32(shot.bgra)
-        if crc == last_crc and not self.force:
-            return None, crc
+        checksum = zlib.adler32(shot.bgra)  # cheaper than crc32; only used to skip unchanged frames
+        if checksum == last_sum and not self.force:
+            return None, checksum
         img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX")
         if img.width > self.max_width:
             h = round(img.height * self.max_width / img.width)
-            img = img.resize((self.max_width, h), Image.BILINEAR)
+            img = img.resize((self.max_width, h), Image.BILINEAR, reducing_gap=2.0)
         buf = io.BytesIO()
-        img.save(buf, "JPEG", quality=self.quality, optimize=False)
-        return buf.getvalue(), crc
+        img.save(buf, "JPEG", quality=self.cur_quality if self.adaptive else self.quality, optimize=False)
+        return buf.getvalue(), checksum
+
+    def on_ack(self):
+        if not self.inflight:
+            return
+        sample = time.monotonic() - self.inflight.popleft()
+        self.rtt = sample if self.rtt is None else self.rtt * 0.8 + sample * 0.2
+        self.can_send.set()
+        if self.adaptive:
+            # Back off quickly when frames take long to arrive, recover slowly.
+            if self.rtt > 0.25 and self.cur_quality > MIN_QUALITY:
+                self.cur_quality = max(MIN_QUALITY, self.cur_quality - 10)
+                self.rtt *= 0.7  # give the change time to show before backing off again
+            elif self.rtt < 0.12 and self.cur_quality < self.quality:
+                self.cur_quality = min(self.quality, self.cur_quality + 2)
 
     async def frame_loop(self):
         loop = asyncio.get_running_loop()
-        last_crc = None
-        last_cursor = None
+        last_sum = None
         pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capture")
         try:
             while not self.ws.closed:
+                await self.can_send.wait()
                 start = time.monotonic()
-                nx, ny, ax, ay = self.cursor_norm()
-                if self.follow and self.monitor != 0 and not (0 <= nx <= 1 and 0 <= ny <= 1):
-                    idx = self.monitor_at(ax, ay)
-                    if idx:
-                        self.monitor = idx
-                        self.force = True
-                        await self.send_json({"t": "switched", "current": idx})
-                        nx, ny, ax, ay = self.cursor_norm()
-                cur = (round(nx, 4), round(ny, 4))
-                if cur != last_cursor:
-                    last_cursor = cur
-                    await self.send_json({"t": "cursor", "x": cur[0], "y": cur[1]})
                 try:
-                    data, last_crc = await loop.run_in_executor(pool, self.grab, last_crc)
+                    data, last_sum = await loop.run_in_executor(pool, self.grab, last_sum)
                 except Exception as e:  # e.g. secure desktop / UAC prompt is up
                     print(f"capture failed: {e}")
                     data = None
                     await asyncio.sleep(0.5)
                 if data is not None:
                     self.force = False
+                    self.inflight.append(time.monotonic())
+                    if len(self.inflight) >= MAX_INFLIGHT:
+                        self.can_send.clear()
                     await self.ws.send_bytes(data)
+                    self.sent_frames += 1
+                    self.sent_bytes += len(data)
                 elapsed = time.monotonic() - start
                 await asyncio.sleep(max(0.0, 1.0 / self.fps - elapsed))
         finally:
             pool.submit(_close_sct)
             pool.shutdown(wait=False)
+
+    async def cursor_loop(self):
+        """Report the pointer position up to 60 times a second, independent of frames,
+        and right away after each relative move so the phone can confirm its prediction."""
+        last = None
+        while not self.ws.closed:
+            try:
+                await asyncio.wait_for(self.cursor_kick.wait(), timeout=1 / 60)
+            except asyncio.TimeoutError:
+                pass
+            self.cursor_kick.clear()
+            nx, ny, ax, ay = self.cursor_norm()
+            if self.follow and self.monitor != 0 and not (0 <= nx <= 1 and 0 <= ny <= 1):
+                idx = self.monitor_at(ax, ay)
+                if idx:
+                    self.monitor = idx
+                    self.force = True
+                    await self.send_json({"t": "switched", "current": idx})
+                    nx, ny, ax, ay = self.cursor_norm()
+                    last = None
+            cur = (round(nx, 5), round(ny, 5), self.last_seq)
+            if cur != last:
+                last = cur
+                await self.send_json({"t": "cursor", "x": cur[0], "y": cur[1], "s": cur[2]})
+
+    async def stats_loop(self):
+        while not self.ws.closed:
+            await asyncio.sleep(1)
+            await self.send_json({
+                "t": "stats",
+                "rtt": round(self.rtt * 1000) if self.rtt is not None else None,
+                "fps": self.sent_frames,
+                "kbps": round(self.sent_bytes * 8 / 1000),
+                "quality": self.cur_quality if self.adaptive else self.quality,
+            })
+            self.sent_frames = self.sent_bytes = 0
 
     def handle_input(self, msg):
         t = msg.get("t")
@@ -283,6 +345,10 @@ class Session:
             mouse_ctl.position = self.to_abs(msg["x"], msg["y"])
         elif t == "rel":
             mouse_ctl.move(int(msg["dx"]), int(msg["dy"]))
+            self.last_seq = int(msg.get("s", self.last_seq))
+            self.cursor_kick.set()
+        elif t == "ack":
+            self.on_ack()
         elif t == "down":
             if "x" in msg:
                 mouse_ctl.position = self.to_abs(msg["x"], msg["y"])
@@ -317,6 +383,9 @@ class Session:
                 self.fps = max(1, min(int(msg["fps"]), 60))
             if "quality" in msg:
                 self.quality = max(10, min(int(msg["quality"]), 95))
+                self.cur_quality = self.quality
+            if "adaptive" in msg:
+                self.adaptive = bool(msg["adaptive"])
             if "maxWidth" in msg:
                 self.max_width = max(320, min(int(msg["maxWidth"]), 7680))
             if "follow" in msg:
@@ -325,6 +394,8 @@ class Session:
             return True
         elif t == "refresh":
             self.force = True
+        if t in ("move", "down", "up", "click"):
+            self.cursor_kick.set()
         return False
 
 
@@ -358,7 +429,7 @@ def make_app(auth, status=None):
         peer = request.remote
         print(f"client connected: {peer}")
         status.clients.append(peer)
-        frames = asyncio.create_task(sess.frame_loop())
+        tasks = [asyncio.create_task(c) for c in (sess.frame_loop(), sess.cursor_loop(), sess.stats_loop())]
         try:
             async for m in ws:
                 if m.type != WSMsgType.TEXT:
@@ -370,7 +441,8 @@ def make_app(auth, status=None):
                 except Exception as e:
                     print(f"bad input {m.data[:200]!r}: {e}")
         finally:
-            frames.cancel()
+            for task in tasks:
+                task.cancel()
             status.clients.remove(peer)
             print(f"client disconnected: {peer}")
         return ws

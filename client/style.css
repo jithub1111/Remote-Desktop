@@ -104,3 +104,4 @@ dialog select { background: var(--panel-2); color: var(--text); border: 0; borde
 .actions button { border: 0; border-radius: 8px; padding: 10px 14px; background: var(--panel-2); }
 .actions .remember { display: flex; gap: 8px; align-items: center; justify-content: center; color: var(--muted); font-size: 14px; }
 .primary { background: var(--accent); }
+.stats { margin: -6px 0 8px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
