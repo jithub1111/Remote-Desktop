@@ -43,6 +43,15 @@ async def check():
             async with s.get(f"http://127.0.0.1:{PORT}/api/files/get",
                              params={"path": str(Path(tmp) / "smoke test.txt")}) as r:
                 assert (await r.read()).decode() == "smoke ✓"
+        # The host must let go of the file once the download is done (Windows locks open files).
+        target = Path(tmp) / "smoke test.txt"
+        for _ in range(40):
+            try:
+                target.unlink()
+                break
+            except PermissionError:
+                await asyncio.sleep(0.05)
+        assert not target.exists(), "host kept the downloaded file open"
         print("files ok")
     except_ok = False
     async with aiohttp.ClientSession() as s:
