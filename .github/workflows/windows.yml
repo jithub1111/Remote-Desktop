@@ -9,6 +9,12 @@ on:
 permissions:
   contents: write
 
+# Two quick merges used to build at the same time, and the older build could
+# finish last and become the "latest" download. Run them one after another.
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: windows-latest
