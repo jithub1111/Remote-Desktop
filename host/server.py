@@ -46,6 +46,7 @@ from pynput import keyboard, mouse
 import audio
 import capture_dxgi
 import clipboard
+import files
 
 if getattr(sys, "frozen", False):  # PyInstaller bundle
     CLIENT_DIR = Path(sys._MEIPASS) / "client"
@@ -578,6 +579,7 @@ def make_app(auth, status=None):
     app.router.add_post("/api/login", login)
     app.router.add_get("/api/ping", ping)
     app.router.add_get("/ws", ws_handler)
+    files.add_routes(app, auth)
     app.router.add_static("/", CLIENT_DIR)
     return app
 

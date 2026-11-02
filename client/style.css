@@ -122,3 +122,18 @@ textarea.clipText { resize: vertical; font-size: 16px; /* no iOS zoom */ }
   content: ""; position: absolute; top: 5px; right: 5px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
 }
 #clipMsg { min-height: 1.2em; margin: 6px 0; }
+
+/* Files */
+.filesBar { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+.filesBar button { border: 0; border-radius: 8px; padding: 6px 10px; background: var(--panel-2); flex: none; }
+.filesPath { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.filesList { max-height: min(50vh, 420px); overflow: auto; border: 1px solid var(--panel-2); border-radius: 8px; -webkit-overflow-scrolling: touch; }
+.fileRow {
+  display: flex; gap: 10px; align-items: center; width: 100%; padding: 10px 12px; border: 0; border-bottom: 1px solid var(--panel-2);
+  background: transparent; text-align: left; font-size: 15px; text-decoration: none; color: var(--text);
+}
+.fileRow:last-child { border-bottom: 0; }
+.fileRow:active { background: var(--panel-2); }
+.fileRow .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fileRow .size { color: var(--muted); font-size: 13px; flex: none; }
+.filesEmpty { padding: 16px; color: var(--muted); text-align: center; }

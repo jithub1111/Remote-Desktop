@@ -662,7 +662,7 @@ function onPhysicalKey(e) {
   return false;
 }
 document.addEventListener("keydown", (e) => {
-  if ($("remote").classList.contains("hidden") || $("settings").open || $("clipDlg").open) return;
+  if ($("remote").classList.contains("hidden") || $("settings").open || $("clipDlg").open || $("filesDlg").open) return;
   if (e.target === kbd) {
     // Typing into the hidden box covers the on-screen keyboard; shortcuts still go here.
     if (!(e.ctrlKey || e.metaKey || e.altKey)) return;
@@ -802,6 +802,108 @@ document.addEventListener("pointerdown", () => {
     renderSound();
   }
 }, true);
+
+// ---------- Files ----------
+const filesDlg = $("filesDlg");
+let filesPath = store.get("filesPath", ""); // "" = the list of places (Desktop, Documents, ...)
+let filesParent = null;
+function filesMsg(text) { $("filesMsg").textContent = text; }
+function fmtSize(n) {
+  if (n == null) return "";
+  if (n < 1024) return `${n} B`;
+  const u = ["KB", "MB", "GB", "TB"];
+  let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+  return `${n < 10 ? n.toFixed(1) : Math.round(n)} ${u[i]}`;
+}
+function fileRow(icon, name, extra) {
+  const el = document.createElement(extra && extra.href ? "a" : "button");
+  el.className = "fileRow";
+  if (el.tagName === "BUTTON") el.type = "button";
+  const i = document.createElement("span"); i.textContent = icon;
+  const n = document.createElement("span"); n.className = "name"; n.textContent = name;
+  el.append(i, n);
+  if (extra && extra.size != null) {
+    const z = document.createElement("span"); z.className = "size"; z.textContent = fmtSize(extra.size); el.append(z);
+  }
+  if (extra && extra.href) { el.href = extra.href; el.setAttribute("download", name); }
+  return el;
+}
+function joinPath(dir, name) {
+  const sep = dir.includes("\\") || /^[A-Za-z]:/.test(dir) ? "\\" : "/";
+  return dir.endsWith(sep) ? dir + name : dir + sep + name;
+}
+async function loadFiles(path) {
+  filesMsg("Loading…");
+  let data;
+  try {
+    const r = await fetch(`api/files/list?path=${encodeURIComponent(path)}`, { headers: { "X-Token": token || "" }, cache: "no-store" });
+    data = await r.json();
+    if (!r.ok) throw new Error(data.error || r.statusText);
+  } catch (e) {
+    filesMsg(`Couldn't open that folder. ${e.message || ""}`);
+    if (path) return loadFiles("");
+    return;
+  }
+  filesPath = data.path; filesParent = data.parent;
+  store.set("filesPath", filesPath);
+  $("filesPath").textContent = filesPath ? `\u200E${filesPath}\u200E` : "Places"; // keep the end of long paths visible
+  $("filesUp").disabled = !filesPath;
+  $("filesUpload").textContent = filesPath ? "Send files to this folder" : "Send files to Downloads";
+  const list = $("filesList");
+  list.textContent = "";
+  if (!filesPath) {
+    for (const p of data.places) {
+      const row = fileRow(p.name.startsWith("Drive") ? "💽" : "📁", p.name);
+      row.onclick = () => loadFiles(p.path);
+      list.append(row);
+    }
+  } else {
+    for (const e of data.entries) {
+      if (e.dir) {
+        const row = fileRow("📁", e.name);
+        row.onclick = () => loadFiles(joinPath(filesPath, e.name));
+        list.append(row);
+      } else {
+        const href = `api/files/get?path=${encodeURIComponent(joinPath(filesPath, e.name))}&token=${encodeURIComponent(token || "")}`;
+        list.append(fileRow("📄", e.name, { size: e.size, href }));
+      }
+    }
+    if (!data.entries.length) {
+      const empty = document.createElement("div"); empty.className = "filesEmpty"; empty.textContent = "This folder is empty.";
+      list.append(empty);
+    }
+  }
+  filesMsg(filesPath ? "Tap a file to save it on this device." : "");
+}
+$("filesBtn").onclick = () => { filesDlg.showModal(); loadFiles(filesPath); };
+$("filesUp").onclick = () => loadFiles(filesParent || "");
+$("filesUpload").onclick = () => $("filesInput").click();
+$("filesInput").onchange = () => {
+  const picked = [...$("filesInput").files];
+  $("filesInput").value = "";
+  if (!picked.length) return;
+  const form = new FormData();
+  for (const f of picked) form.append("file", f, f.name);
+  const total = picked.reduce((a, f) => a + f.size, 0);
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", `api/files/upload?dir=${encodeURIComponent(filesPath)}`);
+  xhr.setRequestHeader("X-Token", token || "");
+  xhr.upload.onprogress = (e) => {
+    const pct = e.lengthComputable ? Math.round((e.loaded / e.total) * 100) : null;
+    filesMsg(`Sending ${picked.length === 1 ? picked[0].name : picked.length + " files"} (${fmtSize(total)})… ${pct != null ? pct + "%" : ""}`);
+  };
+  xhr.onload = () => {
+    let data = {};
+    try { data = JSON.parse(xhr.responseText); } catch {}
+    if (xhr.status === 200) {
+      const where = data.dir || "the PC";
+      loadFiles(filesPath).then(() => filesMsg(`Sent ${data.saved.length} file${data.saved.length === 1 ? "" : "s"} to ${where}.`));
+    } else filesMsg(data.error || `Upload failed (${xhr.status}).`);
+  };
+  xhr.onerror = () => filesMsg("Upload failed. Check the connection and try again.");
+  xhr.send(form);
+};
 
 // ---------- Clipboard ----------
 let pcClip = null;

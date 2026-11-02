@@ -29,6 +29,21 @@ async def check():
             assert r.status == 200
         async with s.post(f"http://127.0.0.1:{PORT}/api/login", json={"pin": PIN}) as r:
             token = (await r.json())["token"]
+    # Files: list places, upload into a temp folder, download it back
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        async with aiohttp.ClientSession(headers={"X-Token": token}) as s:
+            async with s.get(f"http://127.0.0.1:{PORT}/api/files/list") as r:
+                assert r.status == 200 and (await r.json())["places"], r.status
+            form = aiohttp.FormData()
+            form.add_field("file", "smoke ✓".encode(), filename="smoke test.txt")
+            async with s.post(f"http://127.0.0.1:{PORT}/api/files/upload", params={"dir": tmp}, data=form) as r:
+                saved = (await r.json())["saved"]
+                assert r.status == 200 and saved[0]["name"] == "smoke test.txt", saved
+            async with s.get(f"http://127.0.0.1:{PORT}/api/files/get",
+                             params={"path": str(Path(tmp) / "smoke test.txt")}) as r:
+                assert (await r.read()).decode() == "smoke ✓"
+        print("files ok")
     except_ok = False
     async with aiohttp.ClientSession() as s:
         try:
