@@ -184,6 +184,17 @@ class Status:
         self.clients = []
 
 
+def valid_crop(c):
+    """A crop rectangle inside the monitor, at least 2% wide and tall, or None for the whole monitor."""
+    try:
+        x0, y0, x1, y1 = (min(max(float(v), 0.0), 1.0) for v in c)
+    except (TypeError, ValueError):
+        return None
+    if x1 - x0 < 0.02 or y1 - y0 < 0.02 or (x0 <= 0 and y0 <= 0 and x1 >= 1 and y1 >= 1):
+        return None
+    return (x0, y0, x1, y1)
+
+
 MAX_INFLIGHT = 2  # frames sent but not yet acknowledged by the phone
 MIN_QUALITY = 25
 
@@ -203,6 +214,9 @@ class Session:
         self.cur_quality = 60      # what adaptive mode is using now
         self.adaptive = True
         self.max_width = 1920
+        # When the phone is zoomed in, it asks for just the visible part of the monitor
+        # (normalized x0, y0, x1, y1) and gets it at up to full resolution: sharp text.
+        self.crop = None
         self.follow = False  # switch monitor automatically when the cursor leaves it
         self.force = True
         self.mons = list_monitors()
@@ -249,17 +263,26 @@ class Session:
         if sct is None:
             sct = _tls.sct = new_mss()
         m = self.mon()
-        shot = sct.grab({"left": m["left"], "top": m["top"], "width": m["width"], "height": m["height"]})
-        checksum = zlib.adler32(shot.bgra)  # cheaper than crc32; only used to skip unchanged frames
+        crop = self.crop
+        if crop:
+            x0, y0 = round(crop[0] * m["width"]), round(crop[1] * m["height"])
+            x1, y1 = round(crop[2] * m["width"]), round(crop[3] * m["height"])
+            region = {"left": m["left"] + x0, "top": m["top"] + y0, "width": x1 - x0, "height": y1 - y0}
+            # report the rectangle actually captured, after rounding to whole pixels
+            crop = [x0 / m["width"], y0 / m["height"], x1 / m["width"], y1 / m["height"]]
+        else:
+            region = {"left": m["left"], "top": m["top"], "width": m["width"], "height": m["height"]}
+        shot = sct.grab(region)
+        checksum = zlib.adler32(shot.bgra) ^ hash(tuple(crop or ()))  # skip unchanged frames
         if checksum == last_sum and not self.force:
-            return None, checksum
+            return None, checksum, None
         img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX")
         if img.width > self.max_width:
             h = round(img.height * self.max_width / img.width)
             img = img.resize((self.max_width, h), Image.BILINEAR, reducing_gap=2.0)
         buf = io.BytesIO()
         img.save(buf, "JPEG", quality=self.cur_quality if self.adaptive else self.quality, optimize=False)
-        return buf.getvalue(), checksum
+        return buf.getvalue(), checksum, crop
 
     def on_ack(self):
         if not self.inflight:
@@ -284,7 +307,7 @@ class Session:
                 await self.can_send.wait()
                 start = time.monotonic()
                 try:
-                    data, last_sum = await loop.run_in_executor(pool, self.grab, last_sum)
+                    data, last_sum, crop = await loop.run_in_executor(pool, self.grab, last_sum)
                 except Exception as e:  # e.g. secure desktop / UAC prompt is up
                     print(f"capture failed: {e}")
                     data = None
@@ -294,6 +317,8 @@ class Session:
                     self.inflight.append(time.monotonic())
                     if len(self.inflight) >= MAX_INFLIGHT:
                         self.can_send.clear()
+                    # Tells the phone where the next picture belongs (None = whole monitor).
+                    await self.send_json({"t": "frame", "crop": crop})
                     await self.ws.send_bytes(data)
                     self.sent_frames += 1
                     self.sent_bytes += len(data)
@@ -318,6 +343,7 @@ class Session:
                 idx = self.monitor_at(ax, ay)
                 if idx:
                     self.monitor = idx
+                    self.crop = None  # the phone resets its zoom on a switch
                     self.force = True
                     await self.send_json({"t": "switched", "current": idx})
                     nx, ny, ax, ay = self.cursor_norm()
@@ -379,6 +405,7 @@ class Session:
             if "monitor" in msg:
                 self.mons = list_monitors()
                 self.monitor = max(0, min(int(msg["monitor"]), len(self.mons) - 1))
+                self.crop = None
             if "fps" in msg:
                 self.fps = max(1, min(int(msg["fps"]), 60))
             if "quality" in msg:
@@ -390,6 +417,8 @@ class Session:
                 self.max_width = max(320, min(int(msg["maxWidth"]), 7680))
             if "follow" in msg:
                 self.follow = bool(msg["follow"])
+            if "crop" in msg:
+                self.crop = valid_crop(msg["crop"])
             self.force = True
             return True
         elif t == "refresh":
