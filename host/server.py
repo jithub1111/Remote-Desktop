@@ -21,7 +21,6 @@ import ssl
 import sys
 import threading
 import time
-import zlib
 from pathlib import Path
 
 # Must happen before any capture/input library touches the display, otherwise
@@ -41,13 +40,16 @@ import mss
 from concurrent.futures import ThreadPoolExecutor
 
 from aiohttp import WSMsgType, web
+import numpy as np
 from PIL import Image
 from pynput import keyboard, mouse
 
 import audio
 import capture_dxgi
+import changes
 import clipboard
 import files
+import local_mouse
 
 if getattr(sys, "frozen", False):  # PyInstaller bundle
     CLIENT_DIR = Path(sys._MEIPASS) / "client"
@@ -113,10 +115,15 @@ def shrink(img, max_width):
     Image.reduce averages whole pixel blocks and takes ~5 ms, and pinch-zoom
     fetches full-resolution detail anyway, so prefer whole-number steps.
     """
-    ratio = img.width / max_width
+    k = shrink_factor(img.width, max_width)
+    return img if k == 1 else img.reduce(k)
+
+
+def shrink_factor(width, max_width):
+    ratio = width / max_width
     if ratio < 1.5:
-        return img  # e.g. 2560 for a 1920 screen: send it sharp rather than pay for a resize
-    return img.reduce(max(2, math.floor(ratio + 0.5)))
+        return 1  # e.g. 2560 for a 1920 screen: send it sharp rather than pay for a resize
+    return max(2, math.floor(ratio + 0.5))
 
 
 class CpuMeter:
@@ -235,6 +242,7 @@ def valid_crop(c):
 
 
 MAX_INFLIGHT = 2  # frames sent but not yet acknowledged by the phone
+MAX_PATCHES = 40  # then a whole picture again, so nothing drifts
 MIN_QUALITY = 25
 
 
@@ -268,6 +276,10 @@ class Session:
         self.sent_frames = 0
         self.sent_bytes = 0
         self.backend = None    # "DXGI" (fast) or "GDI" (fallback), for the stats line
+        self.gdi = changes.Tracker()  # change tracking when DXGI isn't available
+        self.patches = 0       # partial updates sent since the last whole picture
+        self.patching = False  # the device understands partial updates
+        self.priority = True   # ignore the PC's own mouse while this device is in use
         self.clip_text = None  # last clipboard text the phone and PC agreed on
         self.audio = None      # audio.Listener while sound is on
         self.audio_error_sent = False
@@ -310,35 +322,65 @@ class Session:
         if crop:
             x0, y0 = round(crop[0] * m["width"]), round(crop[1] * m["height"])
             x1, y1 = round(crop[2] * m["width"]), round(crop[3] * m["height"])
-            region = {"left": m["left"] + x0, "top": m["top"] + y0, "width": x1 - x0, "height": y1 - y0}
             # report the rectangle actually captured, after rounding to whole pixels
             crop = [x0 / m["width"], y0 / m["height"], x1 / m["width"], y1 / m["height"]]
+        quality = self.cur_quality if self.adaptive else self.quality
+        got = capture_dxgi.grab(m) if sys.platform == "win32" and self.monitor != 0 else None
+        if got is not None:
+            arr, frame_id, tracker = got
+            self.backend = "DXGI"
         else:
-            region = {"left": m["left"], "top": m["top"], "width": m["width"], "height": m["height"]}
-        img = None
-        if sys.platform == "win32" and self.monitor != 0:
-            got = capture_dxgi.grab(m)
-            if got is not None:
-                arr, frame_id = got
-                checksum = (frame_id, tuple(crop or ()))  # Windows says whether anything changed
-                if checksum == last_sum and not self.force:
-                    return None, checksum, None
-                if crop:
-                    arr = arr[region["top"] - m["top"]:region["top"] - m["top"] + region["height"],
-                              region["left"] - m["left"]:region["left"] - m["left"] + region["width"]]
-                img = Image.fromarray(arr)
-                self.backend = "DXGI"
-        if img is None:
-            shot = sct.grab(region)
-            checksum = zlib.adler32(shot.bgra) ^ hash(tuple(crop or ()))  # skip unchanged frames
-            if checksum == last_sum and not self.force:
-                return None, checksum, None
-            img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            shot = sct.grab({"left": m["left"], "top": m["top"], "width": m["width"], "height": m["height"]})
+            # copy: mss may reuse its buffer, and the tracker keeps this picture to compare with
+            arr = np.frombuffer(shot.bgra, np.uint8).reshape(shot.height, shot.width, 4).copy()
+            tracker = self.gdi
+            frame_id = tracker.update(arr)
             self.backend = "GDI"
-        img = shrink(img, self.max_width)
+        # frame_id only moves when pixels changed; id(tracker) tells sources apart
+        checksum = (frame_id, tuple(crop or ()), id(tracker))
+        if checksum == last_sum and not self.force:
+            return None, checksum, None, None
+        patch = None
+        if crop:
+            arr = arr[y0:y1, x0:x1]
+        else:
+            patch = self.patch_box(m, last_sum, tracker)
+        if patch:
+            px0, py0, px1, py1 = patch
+            arr = arr[py0:py1, px0:px1]
+            self.patches += 1
+        else:
+            self.patches = 0
+        arr = np.ascontiguousarray(arr)
+        img = Image.frombuffer("RGB", (arr.shape[1], arr.shape[0]), arr, "raw", "BGRX", 0, 1)
+        if patch:
+            # a piece must shrink by the same step as the whole picture it lands on
+            k = shrink_factor(m["width"], self.max_width)
+            img = img if k == 1 else img.reduce(k)
+            patch = [px0 / m["width"], py0 / m["height"], px1 / m["width"], py1 / m["height"]]
+        else:
+            img = shrink(img, self.max_width)
         buf = io.BytesIO()
-        img.save(buf, "JPEG", quality=self.cur_quality if self.adaptive else self.quality, optimize=False)
-        return buf.getvalue(), checksum, crop
+        img.save(buf, "JPEG", quality=quality, optimize=False)
+        return buf.getvalue(), checksum, crop, patch
+
+    def patch_box(self, m, last_sum, tracker):
+        """Pixel box to re-send when only part of the screen changed (typing, a clock,
+        a progress bar), or None to send the whole picture."""
+        if (self.force or self.patches >= MAX_PATCHES or not isinstance(last_sum, tuple)
+                or last_sum[1] != () or last_sum[2] != id(tracker) or not self.patching):
+            return None
+        box = tracker.since(last_sum[0])
+        if box is None:
+            return None
+        # Line up with JPEG's 16-pixel blocks (in the sent picture's scale) so edges blend in.
+        step = 16 * shrink_factor(m["width"], self.max_width)
+        x0, y0 = box[0] // step * step, box[1] // step * step
+        x1 = min(m["width"], -(-box[2] // step) * step)
+        y1 = min(m["height"], -(-box[3] // step) * step)
+        if (x1 - x0) * (y1 - y0) > 0.4 * m["width"] * m["height"]:
+            return None  # most of the screen changed: a whole picture is just as cheap
+        return (x0, y0, x1, y1)
 
     def on_ack(self):
         if not self.inflight:
@@ -363,7 +405,7 @@ class Session:
                 await self.can_send.wait()
                 start = time.monotonic()
                 try:
-                    data, last_sum, crop = await loop.run_in_executor(pool, self.grab, last_sum)
+                    data, last_sum, crop, patch = await loop.run_in_executor(pool, self.grab, last_sum)
                 except Exception as e:  # e.g. secure desktop / UAC prompt is up
                     print(f"capture failed: {e}")
                     data = None
@@ -374,7 +416,10 @@ class Session:
                     if len(self.inflight) >= MAX_INFLIGHT:
                         self.can_send.clear()
                     # Tells the phone where the next picture belongs (None = whole monitor).
-                    await self.send_json({"t": "frame", "crop": crop})
+                    msg = {"t": "frame", "crop": crop}
+                    if patch:
+                        msg["patch"] = patch  # lay this piece over the current whole picture
+                    await self.send_json(msg)
                     await self.ws.send_bytes(data)
                     self.sent_frames += 1
                     self.sent_bytes += len(data)
@@ -539,6 +584,10 @@ class Session:
                 self.follow = bool(msg["follow"])
             if "crop" in msg:
                 self.crop = valid_crop(msg["crop"])
+            if "priority" in msg:
+                self.priority = bool(msg["priority"])
+            if "patches" in msg:
+                self.patching = bool(msg["patches"])
             if "audio" in msg:
                 self.set_audio(bool(msg["audio"]))
             self.force = True
@@ -549,6 +598,8 @@ class Session:
             self.set_clipboard(msg.get("text", ""), bool(msg.get("paste")))
         if t in ("move", "down", "up", "click"):
             self.cursor_kick.set()
+        if self.priority and t in ("move", "rel", "down", "up", "click", "scroll"):
+            local_mouse.remote_activity()
         return False
 
 
@@ -582,6 +633,7 @@ def make_app(auth, status=None):
         peer = request.remote
         print(f"client connected: {peer}")
         status.clients.append(peer)
+        local_mouse.acquire()
         tasks = [asyncio.create_task(c) for c in (sess.frame_loop(), sess.cursor_loop(), sess.stats_loop(), sess.clip_loop(), sess.audio_loop())]
         try:
             async for m in ws:
@@ -597,6 +649,7 @@ def make_app(auth, status=None):
             for task in tasks:
                 task.cancel()
             status.clients.remove(peer)
+            local_mouse.release()
             print(f"client disconnected: {peer}")
         return ws
 
