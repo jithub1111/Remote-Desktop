@@ -14,6 +14,12 @@ const stage = $("stage"), screenEl = $("screen");
 // Safari, which blocked touch handling and made the cursor move in jumps).
 const bufs = [$("buf0"), $("buf1")];
 let front = 0;
+// Zoomed-in detail: a full-resolution picture of just the visible area, laid over the
+// (older) whole-monitor picture at the right spot.
+const cropBufs = [$("crop0"), $("crop1")];
+let cropFront = 0;
+let nextCrop = null;   // where the next binary frame belongs, from the host's "frame" message
+let sentCrop = null, cropTimer = null;
 const frame = { w: 0, h: 0 };
 const cursorEl = $("cursor"), statusEl = $("status");
 
@@ -118,7 +124,7 @@ function connect() {
     if (typeof ev.data === "string") onJson(JSON.parse(ev.data));
     else {
       send({ t: "ack" }); // lets the host send the next frame (flow control)
-      onFrame(ev.data);
+      onFrame(ev.data, nextCrop);
     }
   };
   ws.onclose = () => {
@@ -154,6 +160,7 @@ function sendConfig(extra) {
   send(Object.assign({
     t: "config", quality: +settings.quality, fps: +settings.fps,
     maxWidth: maxWidth(), follow: settings.follow, monitor: currentMonitor, adaptive: settings.adaptive,
+    crop: sentCrop,
   }, extra || {}));
 }
 
@@ -162,9 +169,13 @@ function onJson(msg) {
     monitors = msg.monitors;
     currentMonitor = msg.current;
     renderMonitors();
+  } else if (msg.t === "frame") {
+    nextCrop = msg.crop;
   } else if (msg.t === "switched") {
     currentMonitor = msg.current;
     renderMonitors();
+    sentCrop = null;
+    resetView();
   } else if (msg.t === "cursor") {
     hostCursor = { x: msg.x, y: msg.y };
     pendingRel = pendingRel.filter((r) => r.s > msg.s);
@@ -209,32 +220,73 @@ function renderStats() {
 }
 
 // ---------- Frames ----------
-let decoding = false, pendingBlob = null;
-async function onFrame(blob) {
-  if (decoding) { pendingBlob = blob; return; } // keep only the newest waiting frame
+let decoding = false, pending = null;
+async function onFrame(blob, crop) {
+  if (decoding) { pending = [blob, crop]; return; } // keep only the newest waiting frame
   decoding = true;
-  const back = bufs[1 - front];
-  const url = URL.createObjectURL(blob);
   try {
-    back.src = url;
-    await back.decode();
-    const resized = frame.w !== back.naturalWidth || frame.h !== back.naturalHeight;
-    if (resized) {
-      frame.w = back.naturalWidth; frame.h = back.naturalHeight;
-      screenEl.style.width = frame.w + "px"; screenEl.style.height = frame.h + "px";
-    }
-    back.classList.add("shown");
-    bufs[front].classList.remove("shown");
-    const old = bufs[front].src;
-    front = 1 - front;
-    if (old.startsWith("blob:")) URL.revokeObjectURL(old);
-    if (resized) resetView();
+    if (crop) await showCrop(blob, crop); else await showFull(blob);
   } catch (e) {
-    URL.revokeObjectURL(url);
     console.warn("frame decode failed", e);
   }
   decoding = false;
-  if (pendingBlob) { const b = pendingBlob; pendingBlob = null; onFrame(b); }
+  if (pending) { const [b, c] = pending; pending = null; onFrame(b, c); }
+}
+
+// Decode into the hidden buffer, then swap, so a half-loaded picture never shows.
+async function swapIn(pair, frontIdx, blob) {
+  const back = pair[1 - frontIdx];
+  const url = URL.createObjectURL(blob);
+  back.src = url;
+  try { await back.decode(); } catch (e) { URL.revokeObjectURL(url); throw e; }
+  back.classList.add("shown");
+  const old = pair[frontIdx];
+  old.classList.remove("shown");
+  if (old.src.startsWith("blob:")) URL.revokeObjectURL(old.src);
+  return back;
+}
+
+async function showFull(blob) {
+  const img = await swapIn(bufs, front, blob);
+  front = 1 - front;
+  cropBufs.forEach((c) => c.classList.remove("shown"));
+  const resized = frame.w !== img.naturalWidth || frame.h !== img.naturalHeight;
+  if (resized) {
+    frame.w = img.naturalWidth; frame.h = img.naturalHeight;
+    screenEl.style.width = frame.w + "px"; screenEl.style.height = frame.h + "px";
+    resetView();
+  }
+}
+
+async function showCrop(blob, [x0, y0, x1, y1]) {
+  if (!frame.w) return; // no whole-monitor picture to place it on yet
+  const back = cropBufs[1 - cropFront];
+  Object.assign(back.style, {
+    left: x0 * 100 + "%", top: y0 * 100 + "%", width: (x1 - x0) * 100 + "%", height: (y1 - y0) * 100 + "%",
+  });
+  await swapIn(cropBufs, cropFront, blob);
+  cropFront = 1 - cropFront;
+}
+
+// The part of the monitor on screen, with a margin so small pans stay sharp.
+function visibleCrop() {
+  if (view.zoom <= 1.05 || !frame.w) return null;
+  const r = stage.getBoundingClientRect(), s = scale();
+  let x0 = -view.tx / (frame.w * s), x1 = (r.width - view.tx) / (frame.w * s);
+  let y0 = -view.ty / (frame.h * s), y1 = (r.height - view.ty) / (frame.h * s);
+  const mx = (x1 - x0) * 0.15, my = (y1 - y0) * 0.15;
+  const c = (v) => Math.min(1, Math.max(0, v));
+  return [c(x0 - mx), c(y0 - my), c(x1 + mx), c(y1 + my)].map((v) => Math.round(v * 1e4) / 1e4);
+}
+
+function scheduleCrop() {
+  clearTimeout(cropTimer);
+  cropTimer = setTimeout(() => {
+    const c = visibleCrop();
+    if (JSON.stringify(c) === JSON.stringify(sentCrop)) return;
+    sentCrop = c;
+    send({ t: "config", crop: c });
+  }, 150);
 }
 
 // ---------- View (fit / zoom / pan) ----------
@@ -261,6 +313,7 @@ function applyView() {
   clampView();
   screenEl.style.transform = `translate(${view.tx}px, ${view.ty}px) scale(${scale()})`;
   placeCursor();
+  scheduleCrop();
 }
 
 function placeCursor() {
@@ -315,7 +368,10 @@ function renderMonitors() {
     b.title = `${m.name} (${m.width}×${m.height})`;
     b.setAttribute("role", "tab");
     b.classList.toggle("active", m.index === currentMonitor);
-    b.onclick = () => { currentMonitor = m.index; sendConfig({ monitor: m.index }); renderMonitors(); };
+    b.onclick = () => {
+      currentMonitor = m.index; sentCrop = null;
+      sendConfig({ monitor: m.index, crop: null }); renderMonitors(); resetView();
+    };
     box.appendChild(b);
   }
 }
