@@ -745,6 +745,19 @@ class Host:
                         sock.context = ts_ctx
 
                 self.ssl_ctx.sni_callback = pick
+
+                def renew():
+                    # Tailscale certificates last 90 days; `tailscale cert` renews when due.
+                    while True:
+                        time.sleep(24 * 3600)
+                        again = tailscale_cert()
+                        if again:
+                            try:
+                                ts_ctx.load_cert_chain(again[1], again[2])  # new connections use it
+                            except Exception as e:
+                                print(f"Tailscale certificate reload failed: {e}")
+
+                threading.Thread(target=renew, daemon=True, name="ts-cert").start()
         self.scheme = "https" if self.ssl_ctx else "http"
         self.auth = Auth(self.pin, None if args.no_persist else data_dir() / "devices.json")
         self.status = Status()
