@@ -27,6 +27,8 @@ jobs:
         run: python tests/smoke.py
       - name: Start-with-Windows setting round-trips
         run: python tests/startup_check.py
+      - name: Clipboard round-trips
+        run: python tests/clipboard_check.py
       - name: Build RemoteDesktopHost.exe
         working-directory: host
         run: pyinstaller --noconfirm --onefile --windowed --icon icon.ico --name RemoteDesktopHost --add-data "../client:client" server.py

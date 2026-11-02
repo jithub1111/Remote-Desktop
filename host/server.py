@@ -43,6 +43,8 @@ from aiohttp import WSMsgType, web
 from PIL import Image
 from pynput import keyboard, mouse
 
+import clipboard
+
 if getattr(sys, "frozen", False):  # PyInstaller bundle
     CLIENT_DIR = Path(sys._MEIPASS) / "client"
 else:
@@ -228,6 +230,7 @@ class Session:
         self.rtt = None    # smoothed frame round trip, seconds
         self.sent_frames = 0
         self.sent_bytes = 0
+        self.clip_text = None  # last clipboard text the phone and PC agreed on
 
     def mon(self):
         idx = self.monitor if self.monitor < len(self.mons) else 0
@@ -365,6 +368,40 @@ class Session:
             })
             self.sent_frames = self.sent_bytes = 0
 
+    async def clip_loop(self):
+        """Tell the phone whenever text is copied on the PC."""
+        loop = asyncio.get_running_loop()
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clipboard")
+        last_seq = object()
+        try:
+            while not self.ws.closed:
+                seq = clipboard.sequence()
+                if seq is None or seq != last_seq:
+                    last_seq = seq
+                    try:
+                        text = await loop.run_in_executor(pool, clipboard.get_text)
+                    except Exception as e:
+                        print(f"clipboard read failed: {e}")
+                        text = None
+                    if text and text != self.clip_text:
+                        self.clip_text = text
+                        await self.send_json({"t": "clip", "text": text})
+                await asyncio.sleep(0.5)
+        finally:
+            pool.shutdown(wait=False)
+
+    def set_clipboard(self, text, paste=False):
+        text = str(text)[:clipboard.MAX_CHARS]
+        self.clip_text = text  # don't echo it straight back to the phone
+        ok = clipboard.set_text(text)
+        if ok and paste:
+            time.sleep(0.05)
+            kbd_ctl.press(keyboard.Key.ctrl)
+            kbd_ctl.press("v")
+            kbd_ctl.release("v")
+            kbd_ctl.release(keyboard.Key.ctrl)
+        return ok
+
     def handle_input(self, msg):
         t = msg.get("t")
         if t == "move":
@@ -423,6 +460,8 @@ class Session:
             return True
         elif t == "refresh":
             self.force = True
+        elif t == "clip":
+            self.set_clipboard(msg.get("text", ""), bool(msg.get("paste")))
         if t in ("move", "down", "up", "click"):
             self.cursor_kick.set()
         return False
@@ -451,14 +490,14 @@ def make_app(auth, status=None):
     async def ws_handler(request):
         if not auth.check(request.query.get("token", "")):
             raise web.HTTPUnauthorized()
-        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=64 * 1024)
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1024 * 1024)
         await ws.prepare(request)
         sess = Session(ws)
         await sess.hello()
         peer = request.remote
         print(f"client connected: {peer}")
         status.clients.append(peer)
-        tasks = [asyncio.create_task(c) for c in (sess.frame_loop(), sess.cursor_loop(), sess.stats_loop())]
+        tasks = [asyncio.create_task(c) for c in (sess.frame_loop(), sess.cursor_loop(), sess.stats_loop(), sess.clip_loop())]
         try:
             async for m in ws:
                 if m.type != WSMsgType.TEXT:
