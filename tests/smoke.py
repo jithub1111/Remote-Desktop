@@ -90,8 +90,9 @@ def main():
                 time.sleep(0.5)
             print(text[-2000:])
             assert "gui ok" in text, "window did not open"
-            cap = [line for line in text.splitlines() if line.startswith("capture:")]
-            print(f"::notice::exe {cap[-1] if cap else 'capture: (not logged yet)'}")
+            for key in ("capture:", "sound:"):
+                lines = [line for line in text.splitlines() if line.startswith(key)]
+                print(f"::notice::exe {lines[-1] if lines else key + ' (not logged yet)'}")
     finally:
         proc.terminate()
 

@@ -856,6 +856,11 @@ def main():
         def warm_up():
             capture_dxgi.available()
             print(f"capture: {capture_dxgi.status()}")
+            try:
+                import soundcard  # noqa: F401  (loaded early so turning sound on is instant)
+                print("sound: ready")
+            except Exception as e:
+                print(f"sound: unavailable ({type(e).__name__}: {e})")
         threading.Thread(target=warm_up, daemon=True).start()
     host = Host(args)
     if args.headless:
