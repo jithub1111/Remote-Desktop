@@ -13,6 +13,7 @@ import hmac
 import io
 import ipaddress
 import json
+import math
 import os
 import secrets
 import socket
@@ -102,6 +103,39 @@ def resolve_key(name):
     if len(name) == 1:
         return keyboard.KeyCode.from_char(name)
     raise ValueError(f"unknown key {name!r}")
+
+
+def shrink(img, max_width):
+    """Make a picture fit max_width cheaply.
+
+    A smooth resize to an arbitrary width costs ~4x more CPU than the JPEG
+    encode itself (2560 -> 1920: ~37 ms vs ~10 ms). Halving/thirding with
+    Image.reduce averages whole pixel blocks and takes ~5 ms, and pinch-zoom
+    fetches full-resolution detail anyway, so prefer whole-number steps.
+    """
+    ratio = img.width / max_width
+    if ratio < 1.5:
+        return img  # e.g. 2560 for a 1920 screen: send it sharp rather than pay for a resize
+    return img.reduce(max(2, math.floor(ratio + 0.5)))
+
+
+class CpuMeter:
+    """This process's CPU use, as % of the whole PC (like Task Manager)."""
+
+    def __init__(self):
+        self.last = (time.monotonic(), time.process_time())
+        self.value = 0
+
+    def percent(self):
+        now = (time.monotonic(), time.process_time())
+        wall, cpu = now[0] - self.last[0], now[1] - self.last[1]
+        if wall >= 0.5:
+            self.value = round(100 * cpu / wall / (os.cpu_count() or 1))
+            self.last = now
+        return self.value
+
+
+cpu_meter = CpuMeter()
 
 
 def list_monitors():
@@ -301,9 +335,7 @@ class Session:
                 return None, checksum, None
             img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX")
             self.backend = "GDI"
-        if img.width > self.max_width:
-            h = round(img.height * self.max_width / img.width)
-            img = img.resize((self.max_width, h), Image.BILINEAR, reducing_gap=2.0)
+        img = shrink(img, self.max_width)
         buf = io.BytesIO()
         img.save(buf, "JPEG", quality=self.cur_quality if self.adaptive else self.quality, optimize=False)
         return buf.getvalue(), checksum, crop
@@ -387,6 +419,7 @@ class Session:
                 "kbps": round(self.sent_bytes * 8 / 1000),
                 "quality": self.cur_quality if self.adaptive else self.quality,
                 "capture": self.backend,
+                "cpu": cpu_meter.percent(),
             })
             self.sent_frames = self.sent_bytes = 0
 

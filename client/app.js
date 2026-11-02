@@ -230,7 +230,7 @@ function renderStats() {
   const el = $("stats");
   if (!el || !stats) return;
   const mbps = (stats.kbps / 1000).toFixed(1);
-  el.textContent = `Delay ${stats.rtt ?? "–"} ms · ${stats.fps} fps · ${mbps} Mbps · quality ${stats.quality}${stats.capture ? ` · ${stats.capture === "DXGI" ? "fast capture" : "basic capture"}` : ""}`;
+  el.textContent = `Delay ${stats.rtt ?? "–"} ms · ${stats.fps} fps · ${mbps} Mbps · quality ${stats.quality}${stats.cpu != null ? ` · PC CPU ${stats.cpu}%` : ""}${stats.capture ? ` · ${stats.capture === "DXGI" ? "fast capture" : "basic capture"}` : ""}`;
 }
 
 // ---------- Frames ----------
