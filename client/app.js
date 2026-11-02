@@ -8,7 +8,13 @@ const store = {
 };
 
 const $ = (id) => document.getElementById(id);
-const stage = $("stage"), canvas = $("screen"), ctx = canvas.getContext("2d");
+const stage = $("stage"), screenEl = $("screen");
+// Two <img> buffers: the next frame decodes in the hidden one, then they swap.
+// img.decode() runs off the main thread (unlike createImageBitmap + canvas on iPad
+// Safari, which blocked touch handling and made the cursor move in jumps).
+const bufs = [$("buf0"), $("buf1")];
+let front = 0;
+const frame = { w: 0, h: 0 };
 const cursorEl = $("cursor"), statusEl = $("status");
 
 const settings = Object.assign(
@@ -140,7 +146,8 @@ function send(obj) {
 function maxWidth() {
   if (settings.res !== "auto") return +settings.res;
   const dpr = window.devicePixelRatio || 1;
-  return Math.min(2560, Math.round(Math.max(screen.width, screen.height) * dpr));
+  // Capped at 1920: larger frames cost the tablet decode time for little visible gain.
+  return Math.min(1920, Math.round(Math.max(screen.width, screen.height) * dpr));
 }
 
 function sendConfig(extra) {
@@ -204,16 +211,26 @@ function renderStats() {
 // ---------- Frames ----------
 let decoding = false, pendingBlob = null;
 async function onFrame(blob) {
-  if (decoding) { pendingBlob = blob; return; }
+  if (decoding) { pendingBlob = blob; return; } // keep only the newest waiting frame
   decoding = true;
+  const back = bufs[1 - front];
+  const url = URL.createObjectURL(blob);
   try {
-    const bmp = await createImageBitmap(blob);
-    const resized = canvas.width !== bmp.width || canvas.height !== bmp.height;
-    if (resized) { canvas.width = bmp.width; canvas.height = bmp.height; }
-    ctx.drawImage(bmp, 0, 0);
-    bmp.close && bmp.close();
+    back.src = url;
+    await back.decode();
+    const resized = frame.w !== back.naturalWidth || frame.h !== back.naturalHeight;
+    if (resized) {
+      frame.w = back.naturalWidth; frame.h = back.naturalHeight;
+      screenEl.style.width = frame.w + "px"; screenEl.style.height = frame.h + "px";
+    }
+    back.classList.add("shown");
+    bufs[front].classList.remove("shown");
+    const old = bufs[front].src;
+    front = 1 - front;
+    if (old.startsWith("blob:")) URL.revokeObjectURL(old);
     if (resized) resetView();
   } catch (e) {
+    URL.revokeObjectURL(url);
     console.warn("frame decode failed", e);
   }
   decoding = false;
@@ -223,11 +240,11 @@ async function onFrame(blob) {
 // ---------- View (fit / zoom / pan) ----------
 function resetView() {
   const r = stage.getBoundingClientRect();
-  if (!canvas.width) return;
-  view.fit = Math.min(r.width / canvas.width, r.height / canvas.height);
+  if (!frame.w) return;
+  view.fit = Math.min(r.width / frame.w, r.height / frame.h);
   view.zoom = 1;
-  view.tx = (r.width - canvas.width * view.fit) / 2;
-  view.ty = (r.height - canvas.height * view.fit) / 2;
+  view.tx = (r.width - frame.w * view.fit) / 2;
+  view.ty = (r.height - frame.h * view.fit) / 2;
   applyView();
 }
 
@@ -235,21 +252,21 @@ function scale() { return view.fit * view.zoom; }
 
 function clampView() {
   const r = stage.getBoundingClientRect();
-  const w = canvas.width * scale(), h = canvas.height * scale();
+  const w = frame.w * scale(), h = frame.h * scale();
   view.tx = w <= r.width ? (r.width - w) / 2 : Math.min(0, Math.max(r.width - w, view.tx));
   view.ty = h <= r.height ? (r.height - h) / 2 : Math.min(0, Math.max(r.height - h, view.ty));
 }
 
 function applyView() {
   clampView();
-  canvas.style.transform = `translate(${view.tx}px, ${view.ty}px) scale(${scale()})`;
+  screenEl.style.transform = `translate(${view.tx}px, ${view.ty}px) scale(${scale()})`;
   placeCursor();
 }
 
 function placeCursor() {
   const s = scale();
-  const x = view.tx + cursor.x * canvas.width * s;
-  const y = view.ty + cursor.y * canvas.height * s;
+  const x = view.tx + cursor.x * frame.w * s;
+  const y = view.ty + cursor.y * frame.h * s;
   const inside = cursor.x >= 0 && cursor.x <= 1 && cursor.y >= 0 && cursor.y <= 1;
   cursorEl.style.display = inside ? "" : "none";
   cursorEl.style.transform = `translate(${x}px, ${y}px)`;
@@ -267,7 +284,7 @@ function zoomAt(px, py, factor) {
 function keepCursorVisible() {
   if (view.zoom <= 1) return;
   const r = stage.getBoundingClientRect(), s = scale(), m = 40;
-  const x = view.tx + cursor.x * canvas.width * s, y = view.ty + cursor.y * canvas.height * s;
+  const x = view.tx + cursor.x * frame.w * s, y = view.ty + cursor.y * frame.h * s;
   if (x < m) view.tx += m - x; else if (x > r.width - m) view.tx -= x - (r.width - m);
   if (y < m) view.ty += m - y; else if (y > r.height - m) view.ty -= y - (r.height - m);
   applyView();
@@ -277,8 +294,8 @@ function keepCursorVisible() {
 function toNorm(px, py) {
   const s = scale();
   return {
-    x: Math.min(1, Math.max(0, (px - view.tx) / (canvas.width * s))),
-    y: Math.min(1, Math.max(0, (py - view.ty) / (canvas.height * s))),
+    x: Math.min(1, Math.max(0, (px - view.tx) / (frame.w * s))),
+    y: Math.min(1, Math.max(0, (py - view.ty) / (frame.h * s))),
   };
 }
 
@@ -334,8 +351,8 @@ let rel = { x: 0, y: 0 };
 
 function hostPxPerScreenPx() {
   const m = monitors[currentMonitor];
-  if (!m || !canvas.width) return 1;
-  return m.width / (canvas.width * scale());
+  if (!m || !frame.w) return 1;
+  return m.width / (frame.w * scale());
 }
 
 stage.addEventListener("pointerdown", (e) => {
