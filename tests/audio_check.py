@@ -28,4 +28,28 @@ async def main():
         print(f"::notice::sound capture ok: {got} packets of 20 ms")
 
 
+def meters():
+    """The volume meters that decide which extra devices to record must load."""
+    import threading
+
+    out = {}
+
+    def run():
+        audio._com_init()
+        from pycaw.pycaw import AudioUtilities
+
+        ids = [d.id for d in AudioUtilities.GetAllDevices(data_flow=0, device_state=1)]  # active outputs
+        out["ids"] = ids
+        out["meters"] = audio._peak_meters(ids)
+        out["peaks"] = [round(f(), 4) for f in out["meters"].values()]
+
+    t = threading.Thread(target=run)
+    t.start()
+    t.join(20)
+    assert "ids" in out, "pycaw could not list devices"
+    assert len(out["meters"]) == len(out["ids"]), "some volume meters could not be read"
+    print(f"::notice::volume meters ok: {len(out['ids'])} output devices, peaks {out['peaks']}")
+
+
+meters()
 asyncio.run(main())

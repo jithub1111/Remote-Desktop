@@ -43,7 +43,7 @@ jobs:
         run: python tests/mouse_check.py
       - name: Build RemoteDesktopHost.exe
         working-directory: host
-        run: pyinstaller --noconfirm --onefile --windowed --icon icon.ico --name RemoteDesktopHost --collect-submodules dxcam --collect-data soundcard --add-data "../client:client" server.py
+        run: pyinstaller --noconfirm --onefile --windowed --icon icon.ico --name RemoteDesktopHost --collect-submodules dxcam --collect-data soundcard --collect-submodules pycaw --add-data "../client:client" server.py
       - name: Smoke test (exe, window)
         env:
           SMOKE_GUI: "1"
