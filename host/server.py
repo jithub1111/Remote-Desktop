@@ -243,6 +243,8 @@ def valid_crop(c):
 
 MAX_INFLIGHT = 2  # frames sent but not yet acknowledged by the phone
 MAX_PATCHES = 40  # then a whole picture again, so nothing drifts
+IDLE_AFTER = 1.5     # seconds without input or screen changes before resting
+IDLE_INTERVAL = 0.2  # while resting, look at the screen 5 times a second instead of every frame
 MIN_QUALITY = 25
 
 
@@ -271,6 +273,8 @@ class Session:
         self.can_send = asyncio.Event()
         self.can_send.set()
         self.cursor_kick = asyncio.Event()
+        self.wake = asyncio.Event()  # input arrived: stop resting and look at the screen now
+        self.busy_until = 0.0        # until then, check the screen at the full frame rate
         self.last_seq = 0  # last relative-move sequence number applied
         self.rtt = None    # smoothed frame round trip, seconds
         self.sent_frames = 0
@@ -423,8 +427,17 @@ class Session:
                     await self.ws.send_bytes(data)
                     self.sent_frames += 1
                     self.sent_bytes += len(data)
-                elapsed = time.monotonic() - start
-                await asyncio.sleep(max(0.0, 1.0 / self.fps - elapsed))
+                now = time.monotonic()
+                if data is not None:
+                    self.busy_until = now + IDLE_AFTER
+                # Nothing changed and nobody touched anything for a while: look less often.
+                # Any input (or a change spotted on the slower checks) brings full speed back.
+                interval = 1.0 / self.fps if now < self.busy_until else max(1.0 / self.fps, IDLE_INTERVAL)
+                self.wake.clear()
+                try:
+                    await asyncio.wait_for(self.wake.wait(), max(0.0, interval - (now - start)))
+                except asyncio.TimeoutError:
+                    pass
         finally:
             pool.submit(_close_sct)
             pool.shutdown(wait=False)
@@ -432,10 +445,12 @@ class Session:
     async def cursor_loop(self):
         """Report the pointer position up to 60 times a second, independent of frames,
         and right away after each relative move so the phone can confirm its prediction."""
-        last = None
+        last, moved = None, 0.0
         while not self.ws.closed:
+            # 60 checks a second while the pointer moves; 10 once it has been still a moment.
+            rest = 1 / 60 if time.monotonic() - moved < IDLE_AFTER else 0.1
             try:
-                await asyncio.wait_for(self.cursor_kick.wait(), timeout=1 / 60)
+                await asyncio.wait_for(self.cursor_kick.wait(), timeout=rest)
             except asyncio.TimeoutError:
                 pass
             self.cursor_kick.clear()
@@ -451,7 +466,7 @@ class Session:
                     last = None
             cur = (round(nx, 5), round(ny, 5), self.last_seq)
             if cur != last:
-                last = cur
+                last, moved = cur, time.monotonic()
                 await self.send_json({"t": "cursor", "x": cur[0], "y": cur[1], "s": cur[2]})
 
     async def stats_loop(self):
@@ -591,6 +606,8 @@ class Session:
             if "audio" in msg:
                 self.set_audio(bool(msg["audio"]))
             self.force = True
+            self.busy_until = time.monotonic() + IDLE_AFTER
+            self.wake.set()
             return True
         elif t == "refresh":
             self.force = True
@@ -598,6 +615,9 @@ class Session:
             self.set_clipboard(msg.get("text", ""), bool(msg.get("paste")))
         if t in ("move", "down", "up", "click"):
             self.cursor_kick.set()
+        if t != "ack":
+            self.busy_until = time.monotonic() + IDLE_AFTER
+            self.wake.set()
         if self.priority and t in ("move", "rel", "down", "up", "click", "scroll"):
             local_mouse.remote_activity()
         return False
