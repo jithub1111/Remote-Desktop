@@ -76,50 +76,82 @@ def run(host):
     ttk.Label(frm, text="Remote Desktop is running", font=("Segoe UI", 14, "bold")).pack()
     ttk.Label(frm, text="Scan with your phone or tablet camera to connect.").pack(pady=(4, 10))
 
-    choice = tk.IntVar(value=0)
-    if len(addresses) > 1:
-        picker = ttk.Frame(frm)
-        picker.pack(pady=(0, 8))
-        seen = set()
-        for i, (label, _) in enumerate(addresses):
-            # one button per kind; extra home addresses go behind "try another address"
-            if label in seen:
-                continue
-            seen.add(label)
-            ttk.Radiobutton(picker, text=label, value=i, variable=choice,
-                            command=lambda: show_url()).pack(side="left", padx=6)
+    addr_box = ttk.Frame(frm)
+    addr_box.pack()
+    state = {"addresses": addresses}
 
-    qr_label = ttk.Label(frm)
-    qr_label.pack()
+    def default_choice(addrs):
+        # Prefer what was picked last time; otherwise Tailscale, which works at home and away.
+        wanted = host.settings.get("qr_choice")
+        labels = [lb for lb, _ in addrs]
+        if wanted in labels:
+            return labels.index(wanted)
+        for i, lb in enumerate(labels):
+            if "Tailscale" in lb:
+                return i
+        return 0
 
-    url_var = tk.StringVar()
-    ttk.Label(frm, textvariable=url_var, font=("Segoe UI", 11)).pack(pady=(10, 0))
+    def build_addresses():
+        for w in addr_box.winfo_children():
+            w.destroy()
+        addrs = state["addresses"]
+        choice = tk.IntVar(value=default_choice(addrs))
 
-    def show_url():
-        url = addresses[choice.get()][1]
-        url_var.set(url)
-        photo = ImageTk.PhotoImage(qr_image(url))
-        qr_label.configure(image=photo)
-        qr_label.image = photo
-
-    show_url()
-    if len(addresses) > len({label for label, _ in addresses}):
-        def next_url():
-            label = addresses[choice.get()][0]
-            same = [i for i, (lb, _) in enumerate(addresses) if lb == label]
-            choice.set(same[(same.index(choice.get()) + 1) % len(same)])
+        def remember():
+            label = addrs[choice.get()][0]
+            host.remember("qr_choice", label)
             show_url()
 
-        ttk.Button(frm, text="Not working? Try another address", command=next_url).pack(pady=(4, 0))
+        if len(addrs) > 1:
+            picker = ttk.Frame(addr_box)
+            picker.pack(pady=(0, 8))
+            seen = set()
+            for i, (label, _) in enumerate(addrs):
+                # one button per kind; extra home addresses go behind "try another address"
+                if label in seen:
+                    continue
+                seen.add(label)
+                ttk.Radiobutton(picker, text=label, value=i, variable=choice,
+                                command=remember).pack(side="left", padx=6)
 
-    if any("Tailscale" in label for label, _ in addresses) and not host.ts_name:
-        ttk.Label(frm, text="Tip: turn on HTTPS Certificates in the Tailscale admin console\n"
-                            "to get rid of the security warning on your phone.",
-                  foreground="#888", justify="center").pack(pady=(8, 0))
-    if not any("Tailscale" in label for label, _ in addresses):
-        ttk.Label(frm, text="To connect when you're away from home, install Tailscale\n"
-                            "on this PC and your phone (see the setup guide).",
-                  foreground="#888", justify="center").pack(pady=(8, 0))
+        qr_label = ttk.Label(addr_box)
+        qr_label.pack()
+        url_var = tk.StringVar()
+        ttk.Label(addr_box, textvariable=url_var, font=("Segoe UI", 11)).pack(pady=(10, 0))
+
+        def show_url():
+            url = addrs[choice.get()][1]
+            url_var.set(url)
+            photo = ImageTk.PhotoImage(qr_image(url))
+            qr_label.configure(image=photo)
+            qr_label.image = photo
+
+        show_url()
+        if len(addrs) > len({label for label, _ in addrs}):
+            def next_url():
+                label = addrs[choice.get()][0]
+                same = [i for i, (lb, _) in enumerate(addrs) if lb == label]
+                choice.set(same[(same.index(choice.get()) + 1) % len(same)])
+                show_url()
+
+            ttk.Button(addr_box, text="Not working? Try another address", command=next_url).pack(pady=(4, 0))
+
+        if any("Tailscale" in label for label, _ in addrs) and not host.ts_name:
+            ttk.Label(addr_box, text="Tip: turn on HTTPS Certificates in the Tailscale admin console\n"
+                                     "to get rid of the security warning on your phone.",
+                      foreground="#888", justify="center").pack(pady=(8, 0))
+        if not any("Tailscale" in label for label, _ in addrs):
+            ttk.Label(addr_box, text="To connect when you're away from home, install Tailscale\n"
+                                     "on this PC and your phone (see the setup guide).\n"
+                                     "If it's installed, its address appears here once it connects.",
+                      foreground="#888", justify="center").pack(pady=(8, 0))
+
+    build_addresses()
+
+    def tailscale_changed():  # called from a background thread
+        state["new"] = host.addresses()
+
+    host.watch_tailscale(tailscale_changed)
 
     ttk.Label(frm, text="Your PIN:").pack(pady=(12, 0))
     pin_var = tk.StringVar(value=host.pin)
@@ -144,6 +176,9 @@ def run(host):
     def refresh():
         clients = list(host.status.clients)
         status_var.set(f"Connected: {', '.join(sorted(set(clients)))}" if clients else "Waiting for a device to connect")
+        if state.get("new"):
+            state["addresses"] = state.pop("new")
+            build_addresses()
         root.after(1000, refresh)
 
     refresh()
@@ -176,6 +211,6 @@ def run(host):
         root.iconify()
     if host.args.gui_test_seconds:  # CI: prove the window builds, then exit
         root.update()
-        print(f"gui ok: {root.winfo_width()}x{root.winfo_height()}, addresses={addresses}")
+        print(f"gui ok: {root.winfo_width()}x{root.winfo_height()}, addresses={state['addresses']}")
         root.after(int(host.args.gui_test_seconds * 1000), root.destroy)
     root.mainloop()

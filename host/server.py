@@ -737,6 +737,9 @@ def tailscale_ips():
     return [ip.strip() for ip in r.stdout.split() if ip.strip()] if r else []
 
 
+_ts_warned = []
+
+
 def tailscale_cert():
     """Get a real HTTPS certificate for this PC's Tailscale name (pc.tailnet.ts.net).
     Works once "HTTPS Certificates" is enabled in the Tailscale admin console.
@@ -752,7 +755,9 @@ def tailscale_cert():
         return None
     cert, key = data_dir() / "tailscale-cert.pem", data_dir() / "tailscale-key.pem"
     if not run_tailscale("cert", "--cert-file", str(cert), "--key-file", str(key), name, timeout=60):
-        print("Tailscale HTTPS certificate not available (enable HTTPS Certificates in the Tailscale admin console)")
+        if not _ts_warned:
+            _ts_warned.append(1)
+            print("Tailscale HTTPS certificate not available (enable HTTPS Certificates in the Tailscale admin console)")
         return None
     return name, str(cert), str(key)
 
@@ -818,37 +823,83 @@ class Host:
                 save_settings(self.settings)
         self.ssl_ctx = None
         self.ts_name = None
+        self._ts_ctx = None
+        self._ts_lock = threading.Lock()
         if args.cert and args.key:
             self.ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
             self.ssl_ctx.load_cert_chain(args.cert, args.key)
-            ts = None if args.no_persist else tailscale_cert()
-            if ts:
+
+            def pick(sock, server_name, _ctx):
                 # Serve the trusted Tailscale certificate to clients that connect by that name.
-                self.ts_name, ts_cert, ts_key = ts
-                ts_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-                ts_ctx.load_cert_chain(ts_cert, ts_key)
+                if self._ts_ctx and server_name and self.ts_name and server_name.lower() == self.ts_name.lower():
+                    sock.context = self._ts_ctx
 
-                def pick(sock, server_name, _ctx):
-                    if server_name and server_name.lower() == self.ts_name.lower():
-                        sock.context = ts_ctx
-
-                self.ssl_ctx.sni_callback = pick
-
-                def renew():
-                    # Tailscale certificates last 90 days; `tailscale cert` renews when due.
-                    while True:
-                        time.sleep(24 * 3600)
-                        again = tailscale_cert()
-                        if again:
-                            try:
-                                ts_ctx.load_cert_chain(again[1], again[2])  # new connections use it
-                            except Exception as e:
-                                print(f"Tailscale certificate reload failed: {e}")
-
-                threading.Thread(target=renew, daemon=True, name="ts-cert").start()
+            self.ssl_ctx.sni_callback = pick
+            if not args.no_persist:
+                self.setup_tailscale()
         self.scheme = "https" if self.ssl_ctx else "http"
         self.auth = Auth(self.pin, None if args.no_persist else data_dir() / "devices.json")
         self.status = Status()
+
+    def setup_tailscale(self):
+        """Load the Tailscale certificate if we can. Returns True once it's in use."""
+        with self._ts_lock:
+            if self.ts_name or not self.ssl_ctx:
+                return bool(self.ts_name)
+            ts = tailscale_cert()
+            if not ts:
+                return False
+            name, cert, key = ts
+            ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            try:
+                ctx.load_cert_chain(cert, key)
+            except Exception as e:
+                print(f"Tailscale certificate could not be loaded: {e}")
+                return False
+            self._ts_ctx, self.ts_name = ctx, name
+            print(f"Tailscale ready: https://{name}:{self.args.port}")
+
+        def renew():
+            # Tailscale certificates last 90 days; `tailscale cert` renews when due.
+            while True:
+                time.sleep(24 * 3600)
+                again = tailscale_cert()
+                if again:
+                    try:
+                        self._ts_ctx.load_cert_chain(again[1], again[2])  # new connections use it
+                    except Exception as e:
+                        print(f"Tailscale certificate reload failed: {e}")
+
+        threading.Thread(target=renew, daemon=True, name="ts-cert").start()
+        return True
+
+    def watch_tailscale(self, on_change, every=10, for_seconds=900):
+        """When Windows starts us at login, Tailscale is often still connecting.
+        Keep checking for a while and call on_change() when its address appears."""
+        if self.args.no_persist or not tailscale_exe():
+            return
+
+        def run():
+            before = self.urls()
+            deadline = time.monotonic() + for_seconds
+            while time.monotonic() < deadline and not self.ts_name:
+                time.sleep(every)
+                self.setup_tailscale()
+                now = self.urls()
+                if now != before:
+                    before = now
+                    on_change()
+
+        threading.Thread(target=run, daemon=True, name="ts-watch").start()
+
+    def remember(self, key, value):
+        if self.args.no_persist or self.settings.get(key) == value:
+            return
+        self.settings[key] = value
+        try:
+            save_settings(self.settings)
+        except OSError:
+            pass
 
     def change_pin(self, pin):
         if not valid_pin(pin):
@@ -953,6 +1004,7 @@ def main():
     host = Host(args)
     if args.headless:
         host.print_banner()
+        host.watch_tailscale(host.print_banner)
         host.run_forever()
         return
     import gui  # tkinter window with the QR code
