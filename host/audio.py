@@ -63,15 +63,23 @@ def _com_init():
     ctypes.windll.ole32.CoInitializeEx(None, 0)  # multithreaded; harmless if already done
 
 
+def _import_pycaw():
+    if "comtypes" not in sys.modules:
+        # Importing comtypes sets up COM on this thread; it must match the multithreaded
+        # mode that _com_init (and soundcard) already chose, or Windows refuses.
+        sys.coinit_flags = 0
+    import comtypes
+    from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+
+    return comtypes, AudioUtilities, IAudioMeterInformation
+
+
 def _peak_meters(ids):
     """{device id: function returning how loud it is playing right now (0.0 = silent)}.
     Reading a meter is free: unlike recording, it doesn't keep Windows Audio busy.
     Returns {} when the meters can't be read (then every device is recorded, as before)."""
     try:
-        if "comtypes" not in sys.modules:
-            sys.coinit_flags = 0  # comtypes must join the multithreaded COM this thread uses
-        import comtypes
-        from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+        comtypes, AudioUtilities, IAudioMeterInformation = _import_pycaw()
 
         enum = AudioUtilities.GetDeviceEnumerator()
         meters = {}

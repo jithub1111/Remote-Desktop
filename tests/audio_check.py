@@ -36,7 +36,7 @@ def meters():
 
     def run():
         audio._com_init()
-        from pycaw.pycaw import AudioUtilities
+        _, AudioUtilities, _ = audio._import_pycaw()
 
         ids = [d.id for d in AudioUtilities.GetAllDevices(data_flow=0, device_state=1)]  # active outputs
         out["ids"] = ids
