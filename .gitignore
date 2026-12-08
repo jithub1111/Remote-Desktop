@@ -5,3 +5,4 @@ build/
 dist/
 *.spec
 *.pem
+host/version.txt

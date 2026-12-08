@@ -41,24 +41,44 @@ jobs:
         run: python tests/audio_check.py
       - name: PC mouse hold-back check
         run: python tests/mouse_check.py
+      - name: Stamp the version
+        shell: bash
+        run: echo "0.1.${{ github.run_number }}" > host/version.txt
       - name: Build RemoteDesktopHost.exe
         working-directory: host
-        run: pyinstaller --noconfirm --onefile --windowed --icon icon.ico --name RemoteDesktopHost --collect-submodules dxcam --collect-data soundcard --collect-submodules pycaw --add-data "../client:client" server.py
+        run: pyinstaller --noconfirm --onefile --windowed --icon icon.ico --name RemoteDesktopHost --collect-submodules dxcam --collect-data soundcard --collect-submodules pycaw --add-data "../client:client" --add-data "version.txt:." server.py
       - name: Smoke test (exe, window)
         env:
           SMOKE_GUI: "1"
         run: python tests/smoke.py host/dist/RemoteDesktopHost.exe
+      - name: Build RemoteDesktopSetup.exe
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc /Q "/DAppVersion=0.1.${{ github.run_number }}" installer\RemoteDesktop.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Setup installs, starts the app, and updates over itself
+        run: python tests/installer_check.py host/dist/RemoteDesktopSetup.exe
+      - name: Tailscale download link still works
+        shell: bash
+        run: |
+          code=$(curl -sIL -o /dev/null -w "%{http_code}" https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe)
+          echo "Tailscale installer link: HTTP $code"
+          [ "$code" = "200" ] || { echo "::error::Tailscale installer link is broken (HTTP $code)"; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: RemoteDesktopHost-windows
-          path: host/dist/RemoteDesktopHost.exe
+          path: |
+            host/dist/RemoteDesktopHost.exe
+            host/dist/RemoteDesktopSetup.exe
       - name: Publish release
         # Every change merged to main becomes the "latest" download.
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
-          gh release create "v0.1.${{ github.run_number }}" host/dist/RemoteDesktopHost.exe
+          gh release create "v0.1.${{ github.run_number }}" host/dist/RemoteDesktopSetup.exe host/dist/RemoteDesktopHost.exe
           --target "${{ github.sha }}" --latest
           --title "Remote Desktop 0.1.${{ github.run_number }}"
-          --notes "Download RemoteDesktopHost.exe below and double-click it. Setup steps are in the README."
+          --notes "Download RemoteDesktopSetup.exe below and double-click it. It installs Remote Desktop and Tailscale, and the app keeps itself up to date after that."

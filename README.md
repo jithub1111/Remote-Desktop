@@ -7,23 +7,21 @@ Control your Windows PC, with all of its monitors, from a phone or tablet. It wo
 
 ## Quick start (Windows)
 
-1. Download **RemoteDesktopHost.exe** from the [latest release](../../releases/latest) and double-click it.
+1. Download **RemoteDesktopSetup.exe** from the [latest release](../../releases/latest) and double-click it.
    Windows SmartScreen may warn because the app isn't signed: click **More info → Run anyway**.
-   Allow it when Windows Firewall asks.
-2. A window opens with a QR code, the address, and your **PIN** (you can change it with **Change PIN**; it stays the
-   same across restarts). Tick **Start with Windows** so it's always available.
-3. Scan the QR code with your phone camera (or type the address), enter the PIN, and you're in.
-4. Add it to your home screen: **Share → Add to Home Screen** (iPhone/iPad) or **⋮ → Add to Home screen** (Android).
+   The setup installs Remote Desktop, makes it start with Windows, and installs Tailscale if it's missing
+   (Tailscale asks Windows for permission once). Allow it when Windows Firewall asks.
+2. If Tailscale asks you to sign in, use the same account as on your phone and tablet. The Remote Desktop
+   window also has a **Sign in to Tailscale** button until you do.
+3. Scan the QR code with your phone camera, enter the **PIN**, and add it to your home screen
+   (**Share → Add to Home Screen** on iPhone/iPad). The **Away from home (Tailscale)** code works at home and away.
 
-### Connecting when you're away from home (Tailscale)
+Remote Desktop updates itself: every few hours it checks for a new release and, while no device is
+connected, installs it and restarts within a few seconds. Turn this off with **Update automatically**.
 
-1. Install [Tailscale](https://tailscale.com/download) on the PC and on your phone, and sign in to both with the same
-   account. Leave it switched on.
-2. Restart Remote Desktop on the PC. The window now has an **Away from home (Tailscale)** QR code. Scan that one on
-   your phone and add it to your home screen. It works both at home and away.
-3. Optional, removes the certificate warning: in the [Tailscale admin console](https://login.tailscale.com/admin/dns)
-   turn on **MagicDNS** and **HTTPS Certificates**, then restart Remote Desktop. The address becomes
-   `https://your-pc.your-tailnet.ts.net:8443` with a trusted certificate.
+Optional, removes the certificate warning: in the [Tailscale admin console](https://login.tailscale.com/admin/dns)
+turn on **MagicDNS** and **HTTPS Certificates**. The address becomes `https://your-pc.your-tailnet.ts.net:8443`
+with a trusted certificate.
 
 ### Running from source
 

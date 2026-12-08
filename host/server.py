@@ -751,6 +751,55 @@ def run_tailscale(*args, timeout=10):
         return None
 
 
+def tailscale_state():
+    """'missing' (not installed), 'needs_login', 'running' or 'starting'."""
+    if not tailscale_exe():
+        return "missing"
+    r = run_tailscale("status", "--json", timeout=5)
+    try:
+        backend = json.loads(r.stdout).get("BackendState", "") if r else ""
+    except Exception:
+        backend = ""
+    if backend in ("NeedsLogin", "NeedsMachineAuth", "Stopped"):
+        return "needs_login"
+    return "running" if backend == "Running" else "starting"
+
+
+def tailscale_login():
+    """Start Tailscale's sign-in and open its sign-in page in the browser."""
+    import subprocess
+    import webbrowser
+
+    exe = tailscale_exe()
+    if not exe:
+        webbrowser.open("https://tailscale.com/download/windows")
+        return
+
+    def run():
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            subprocess.Popen([exe, "up"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+        except Exception:
+            pass
+        for _ in range(30):  # the sign-in link shows up in the status a moment later
+            time.sleep(1)
+            r = run_tailscale("status", "--json", timeout=5)
+            try:
+                data = json.loads(r.stdout) if r else {}
+            except Exception:
+                data = {}
+            if data.get("AuthURL"):
+                webbrowser.open(data["AuthURL"])
+                return
+            if data.get("BackendState") == "Running":
+                return
+        gui = Path(exe).with_name("tailscale-ipn.exe")  # fall back to Tailscale's own window
+        if gui.exists():
+            subprocess.Popen([str(gui)], creationflags=flags)
+
+    threading.Thread(target=run, daemon=True, name="ts-login").start()
+
+
 def tailscale_ips():
     """IPv4 addresses Tailscale gave this PC (empty if not installed or not signed in)."""
     r = run_tailscale("ip", "-4", timeout=5)
@@ -911,6 +960,10 @@ class Host:
                     on_change()
 
         threading.Thread(target=run, daemon=True, name="ts-watch").start()
+
+    # The window calls these (gui.py can't import this module: it runs as __main__).
+    tailscale_state = staticmethod(tailscale_state)
+    tailscale_login = staticmethod(tailscale_login)
 
     def remember(self, key, value):
         if self.args.no_persist or self.settings.get(key) == value:

@@ -6,6 +6,8 @@ from tkinter import messagebox, simpledialog, ttk
 import qrcode
 from PIL import ImageTk
 
+import updater
+
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "RemoteDesktopHost"
 
@@ -95,7 +97,7 @@ def run(host):
         for w in addr_box.winfo_children():
             w.destroy()
         addrs = state["addresses"]
-        choice = tk.IntVar(value=default_choice(addrs))
+        choice = state["choice"] = tk.IntVar(value=default_choice(addrs))
 
         def remember():
             label = addrs[choice.get()][0]
@@ -116,7 +118,7 @@ def run(host):
 
         qr_label = ttk.Label(addr_box)
         qr_label.pack()
-        url_var = tk.StringVar()
+        url_var = state["url_var"] = tk.StringVar()  # keep a reference, or Tk blanks the label
         ttk.Label(addr_box, textvariable=url_var, font=("Segoe UI", 11)).pack(pady=(10, 0))
 
         def show_url():
@@ -141,10 +143,19 @@ def run(host):
                                      "to get rid of the security warning on your phone.",
                       foreground="#888", justify="center").pack(pady=(8, 0))
         if not any("Tailscale" in label for label, _ in addrs):
-            ttk.Label(addr_box, text="To connect when you're away from home, install Tailscale\n"
-                                     "on this PC and your phone (see the setup guide).\n"
-                                     "If it's installed, its address appears here once it connects.",
-                      foreground="#888", justify="center").pack(pady=(8, 0))
+            ts = host.tailscale_state()
+            if ts == "needs_login":
+                ttk.Label(addr_box, text="To connect when you're away from home, sign in to Tailscale\n"
+                                         "with the same account as on your iPad and iPhone.",
+                          foreground="#888", justify="center").pack(pady=(8, 0))
+                ttk.Button(addr_box, text="Sign in to Tailscale", command=host.tailscale_login).pack(pady=(4, 0))
+            elif ts == "missing":
+                ttk.Label(addr_box, text="To connect when you're away from home, install Tailscale\n"
+                                         "on this PC and your phone (see the setup guide).",
+                          foreground="#888", justify="center").pack(pady=(8, 0))
+            else:
+                ttk.Label(addr_box, text="Tailscale is starting; its address appears here once it connects.",
+                          foreground="#888", justify="center").pack(pady=(8, 0))
 
     build_addresses()
 
@@ -152,6 +163,30 @@ def run(host):
         state["new"] = host.addresses()
 
     host.watch_tailscale(tailscale_changed)
+
+    def tailscale_signin_watch():
+        # Until Tailscale has an address here, notice when it gets installed or signed in
+        # (the Sign in button then gives way to the Tailscale QR code).
+        import threading
+        import time
+
+        def run():
+            last = None
+            while not any("Tailscale" in lb for lb, _ in state["addresses"]):
+                ts = host.tailscale_state()
+                if ts == "running":
+                    host.setup_tailscale()
+                if (ts != last and last is not None) or ts == "running":
+                    new = host.addresses()
+                    if new != state["addresses"] or ts != last:
+                        state["new"] = new
+                last = ts
+                time.sleep(10)
+
+        threading.Thread(target=run, daemon=True, name="ts-signin").start()
+
+    if not host.args.no_persist:
+        tailscale_signin_watch()
 
     ttk.Label(frm, text="Your PIN:").pack(pady=(12, 0))
     pin_var = tk.StringVar(value=host.pin)
@@ -205,6 +240,19 @@ def run(host):
             host.auth.forget_all()
 
     ttk.Button(opts, text="Forget remembered devices", command=forget).pack(anchor="w", pady=(6, 0))
+
+    auto_var = tk.BooleanVar(value=host.settings.get("auto_update", True))
+    ttk.Checkbutton(opts, text="Update automatically (only while no device is connected)", variable=auto_var,
+                    command=lambda: host.remember("auto_update", auto_var.get())).pack(anchor="w", pady=(6, 0))
+    update_var = tk.StringVar(value=updater.status)
+    ttk.Label(opts, textvariable=update_var, foreground="#888").pack(anchor="w")
+    updater.start(host, lambda: host.settings.get("auto_update", True))
+
+    def refresh_update():
+        update_var.set(updater.status)
+        root.after(5000, refresh_update)
+
+    refresh_update()
     ttk.Label(frm, text="Closing this window stops remote access.", foreground="#888").pack(pady=(12, 0))
 
     if host.args.minimized:
