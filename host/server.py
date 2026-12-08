@@ -243,6 +243,8 @@ def valid_crop(c):
 
 MAX_INFLIGHT = 2  # frames sent but not yet acknowledged by the phone
 MAX_PATCHES = 40  # then a whole picture again, so nothing drifts
+EDGE_PUSH = 250      # extra pixels of push needed to cross onto the next monitor
+EDGE_RESET = 0.7     # seconds without pushing before the push starts over
 IDLE_AFTER = 1.5     # seconds without input or screen changes before resting
 IDLE_INTERVAL = 0.2  # while resting, look at the screen 5 times a second instead of every frame
 MIN_QUALITY = 25
@@ -284,6 +286,9 @@ class Session:
         self.patches = 0       # partial updates sent since the last whole picture
         self.patching = False  # the device understands partial updates
         self.priority = True   # ignore the PC's own mouse while this device is in use
+        self.edge_push = 0     # how far the cursor was pushed against a monitor edge
+        self.edge_time = 0.0
+        self.edge_threshold = EDGE_PUSH
         self.clip_text = None  # last clipboard text the phone and PC agreed on
         self.audio = None      # audio.Listener while sound is on
         self.audio_error_sent = False
@@ -545,12 +550,40 @@ class Session:
             kbd_ctl.release(keyboard.Key.ctrl)
         return ok
 
+    def sticky_edge(self, dx, dy):
+        """With "switch monitor when the cursor moves to it", the cursor stops at the
+        monitor's edge and only crosses after an extra push of EDGE_PUSH pixels, so
+        reaching for something at the edge doesn't flip to the next monitor."""
+        x, y = mouse_ctl.position
+        m = self.mon()
+        left, top = m["left"], m["top"]
+        right, bottom = left + m["width"] - 1, top + m["height"] - 1
+        nx, ny = x + dx, y + dy
+        cx, cy = min(max(nx, left), right), min(max(ny, top), bottom)
+        over = abs(nx - cx) + abs(ny - cy)
+        if not over or self.monitor_at(nx, ny) in (None, self.monitor):
+            if not over:
+                self.edge_push = 0
+            return dx, dy
+        now = time.monotonic()
+        if now - self.edge_time > EDGE_RESET:
+            self.edge_push = 0  # a pause starts the push over
+        self.edge_time = now
+        self.edge_push += over
+        if self.edge_push >= self.edge_threshold:
+            self.edge_push = 0
+            return dx, dy
+        return cx - x, cy - y
+
     def handle_input(self, msg):
         t = msg.get("t")
         if t == "move":
             mouse_ctl.position = self.to_abs(msg["x"], msg["y"])
         elif t == "rel":
-            mouse_ctl.move(int(msg["dx"]), int(msg["dy"]))
+            dx, dy = int(msg["dx"]), int(msg["dy"])
+            if self.follow and self.monitor != 0:
+                dx, dy = self.sticky_edge(dx, dy)
+            mouse_ctl.move(dx, dy)
             self.last_seq = int(msg.get("s", self.last_seq))
             self.cursor_kick.set()
         elif t == "ack":
@@ -599,6 +632,8 @@ class Session:
                 self.follow = bool(msg["follow"])
             if "crop" in msg:
                 self.crop = valid_crop(msg["crop"])
+            if "edge" in msg:
+                self.edge_threshold = max(0, min(int(msg["edge"]), 2000))
             if "priority" in msg:
                 self.priority = bool(msg["priority"])
             if "patches" in msg:
@@ -623,7 +658,7 @@ class Session:
         return False
 
 
-def make_app(auth, status=None):
+def make_app(auth, status=None, peers=None):
     status = status or Status()
     async def index(request):
         return web.FileResponse(CLIENT_DIR / "index.html")
@@ -641,7 +676,15 @@ def make_app(auth, status=None):
         return web.json_response({"error": "Wrong PIN"}, status=401)
 
     async def ping(request):
-        return web.json_response({"ok": True})
+        return web.json_response({"ok": True, "app": "remote-desktop", "name": socket.gethostname()})
+
+    async def peers_handler(request):
+        """Other PCs running Remote Desktop that this device could switch to."""
+        token = request.headers.get("X-Token") or request.query.get("token", "")
+        if not auth.check(token):
+            raise web.HTTPUnauthorized()
+        found = await peers() if peers else []
+        return web.json_response({"self": socket.gethostname(), "computers": found})
 
     async def ws_handler(request):
         if not auth.check(request.query.get("token", "")):
@@ -684,6 +727,7 @@ def make_app(auth, status=None):
     app.router.add_get("/", index)
     app.router.add_post("/api/login", login)
     app.router.add_get("/api/ping", ping)
+    app.router.add_get("/api/computers", peers_handler)
     app.router.add_get("/ws", ws_handler)
     files.add_routes(app, auth)
     app.router.add_static("/", CLIENT_DIR)
@@ -961,6 +1005,44 @@ class Host:
 
         threading.Thread(target=run, daemon=True, name="ts-watch").start()
 
+    async def find_peers(self):
+        """Other computers on this Tailscale network that run Remote Desktop:
+        [{"name", "url"}]. Checked at most once a minute."""
+        now = time.monotonic()
+        cache = getattr(self, "_peers", None)
+        if cache and now - cache[0] < 60:
+            return cache[1]
+        loop = asyncio.get_running_loop()
+        r = await loop.run_in_executor(None, lambda: run_tailscale("status", "--json", timeout=5))
+        try:
+            peers = list((json.loads(r.stdout).get("Peer") or {}).values()) if r else []
+        except Exception:
+            peers = []
+        port = self.args.port
+        import aiohttp
+
+        async def probe(p):
+            ips = [ip for ip in p.get("TailscaleIPs") or [] if ":" not in ip]
+            if not p.get("Online") or not ips:
+                return None
+            try:
+                timeout = aiohttp.ClientTimeout(total=3)
+                async with aiohttp.ClientSession(timeout=timeout) as s:
+                    async with s.get(f"https://{ips[0]}:{port}/api/ping", ssl=False) as resp:
+                        info = await resp.json()
+                if info.get("app") != "remote-desktop":
+                    return None
+            except Exception:
+                return None
+            dns = (p.get("DNSName") or "").rstrip(".")
+            return {"name": info.get("name") or p.get("HostName") or ips[0],
+                    "url": f"https://{dns or ips[0]}:{port}/"}
+
+        found = [x for x in await asyncio.gather(*(probe(p) for p in peers)) if x]
+        found.sort(key=lambda x: x["name"].lower())
+        self._peers = (now, found)
+        return found
+
     # The window calls these (gui.py can't import this module: it runs as __main__).
     tailscale_state = staticmethod(tailscale_state)
     tailscale_login = staticmethod(tailscale_login)
@@ -1001,7 +1083,7 @@ class Host:
 
 
     def app(self):
-        return make_app(self.auth, self.status)
+        return make_app(self.auth, self.status, self.find_peers)
 
     def print_banner(self):
         print("=" * 52)
