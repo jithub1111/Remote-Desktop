@@ -25,6 +25,7 @@
       <label class="remember"><input id="remember" type="checkbox"> Remember this device (skip the PIN)</label>
       <button type="submit" class="primary">Connect</button>
       <p id="loginError" class="error" role="alert"></p>
+      <button type="button" id="loginPcs" class="link">Other computers…</button>
     </form>
   </section>
 
@@ -33,6 +34,7 @@
     <header id="toolbar">
       <div id="monitors" class="seg" role="tablist" aria-label="Monitors"></div>
       <div class="spacer"></div>
+      <button id="pcsBtn" class="tb" title="Switch to another computer" aria-label="Computers">💻</button>
       <button id="modeBtn" class="tb" title="Switch between touch and trackpad mode">Touch</button>
       <button id="kbdBtn" class="tb" title="Keyboard" aria-label="Keyboard">⌨</button>
       <button id="keysBtn" class="tb" title="Special keys" aria-label="Special keys">⌘</button>
@@ -116,6 +118,14 @@
           <input id="speed" type="range" min="0.5" max="4" step="0.25">
         </label>
         <label class="row"><input id="follow" type="checkbox"> Switch monitor when the cursor moves to it</label>
+        <label>Edge push before switching monitor
+          <select id="edge">
+            <option value="0">None (switch right away)</option>
+            <option value="120">Light</option>
+            <option value="250">Medium</option>
+            <option value="500">Strong</option>
+          </select>
+        </label>
         <label class="row"><input id="priority" type="checkbox"> Ignore the PC's own mouse while I'm using this device</label>
         <label class="row"><input id="cmdCtrl" type="checkbox"> ⌘ Command key works as Ctrl (⌘C copies, ⌘V pastes)</label>
         <div class="help">
@@ -166,6 +176,21 @@
       </form>
     </dialog>
   </section>
+
+  <dialog id="pcsDlg">
+    <form method="dialog">
+      <h2>Computers</h2>
+      <div id="pcsList" class="pcsList"></div>
+      <p id="pcsMsg" class="help" role="status"></p>
+      <p class="clipLabel">Add a computer by its address</p>
+      <div class="pcAddRow">
+        <input id="pcName" type="text" placeholder="Name (e.g. Laptop)" autocomplete="off">
+        <input id="pcAddr" type="text" placeholder="laptop.tailnet.ts.net or 192.168.1.20" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button type="button" id="pcAdd">Add</button>
+      </div>
+      <div class="actions"><button value="close" class="primary">Done</button></div>
+    </form>
+  </dialog>
 
   <script src="app.js"></script>
 </body>

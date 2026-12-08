@@ -27,7 +27,7 @@ const cursorEl = $("cursor"), statusEl = $("status");
 
 const savedSettings = store.get("settings", {});
 const settings = Object.assign(
-  { quality: 60, fps: 30, res: "auto", speed: 1, follow: false, mode: "touch", adaptive: true, cmdCtrl: true, priority: true },
+  { quality: 60, fps: 30, res: "auto", speed: 1, follow: false, mode: "touch", adaptive: true, cmdCtrl: true, priority: true, edge: 250 },
   savedSettings
 );
 if (savedSettings.v !== 2) {
@@ -171,7 +171,7 @@ function sendConfig(extra) {
   send(Object.assign({
     t: "config", quality: +settings.quality, fps: +settings.fps,
     maxWidth: maxWidth(), follow: settings.follow, monitor: currentMonitor, adaptive: settings.adaptive,
-    crop: sentCrop, patches: true, priority: settings.priority, audio: !!(settings.audio && audioCtx),
+    crop: sentCrop, patches: true, priority: settings.priority, edge: +settings.edge, audio: !!(settings.audio && audioCtx),
   }, extra || {}));
 }
 
@@ -187,7 +187,7 @@ function onJson(msg) {
     currentMonitor = msg.current;
     renderMonitors();
     sentCrop = null;
-    resetView();
+    keepZoomOnSwitch();
   } else if (msg.t === "cursor") {
     hostCursor = { x: msg.x, y: msg.y };
     pendingRel = pendingRel.filter((r) => r.s > msg.s);
@@ -303,7 +303,8 @@ async function showFull(blob) {
   if (resized) {
     frame.w = img.naturalWidth; frame.h = img.naturalHeight;
     screenEl.style.width = frame.w + "px"; screenEl.style.height = frame.h + "px";
-    resetView();
+    resetView(carryZoom);
+    carryZoom = 1;
   }
 }
 
@@ -339,14 +340,29 @@ function scheduleCrop() {
 }
 
 // ---------- View (fit / zoom / pan) ----------
-function resetView() {
+// zoom = 1 fits the whole monitor; a larger zoom is kept and centred on the pointer.
+function resetView(zoom = 1) {
   const r = stage.getBoundingClientRect();
   if (!frame.w) return;
   view.fit = Math.min(r.width / frame.w, r.height / frame.h);
-  view.zoom = 1;
-  view.tx = (r.width - frame.w * view.fit) / 2;
-  view.ty = (r.height - frame.h * view.fit) / 2;
+  view.zoom = zoom;
+  const s = scale();
+  if (zoom > 1) {
+    view.tx = r.width / 2 - cursor.x * frame.w * s;
+    view.ty = r.height / 2 - cursor.y * frame.h * s;
+  } else {
+    view.tx = (r.width - frame.w * s) / 2;
+    view.ty = (r.height - frame.h * s) / 2;
+  }
   applyView();
+}
+
+// Changing monitor keeps the zoom. The next monitor may have another size, in which
+// case its first picture re-fits the view: carryZoom brings the zoom along.
+let carryZoom = 1;
+function keepZoomOnSwitch() {
+  carryZoom = view.zoom;
+  resetView(view.zoom);
 }
 
 function scale() { return view.fit * view.zoom; }
@@ -419,7 +435,7 @@ function renderMonitors() {
     b.classList.toggle("active", m.index === currentMonitor);
     b.onclick = () => {
       currentMonitor = m.index; sentCrop = null;
-      sendConfig({ monitor: m.index, crop: null }); renderMonitors(); resetView();
+      sendConfig({ monitor: m.index, crop: null }); renderMonitors(); keepZoomOnSwitch();
     };
     box.appendChild(b);
   }
@@ -765,10 +781,11 @@ $("menuBtn").onclick = () => {
   $("adaptive").checked = settings.adaptive;
   $("cmdCtrl").checked = settings.cmdCtrl;
   $("priority").checked = settings.priority;
+  $("edge").value = settings.edge;
   renderStats();
   dlg.showModal();
 };
-for (const id of ["quality", "fps", "res", "speed", "follow", "adaptive", "cmdCtrl", "priority"]) {
+for (const id of ["quality", "fps", "res", "speed", "follow", "adaptive", "cmdCtrl", "priority", "edge"]) {
   $(id).addEventListener("change", () => {
     const el = $(id);
     settings[id] = el.type === "checkbox" ? el.checked : (id === "res" ? el.value : +el.value);
@@ -1010,4 +1027,72 @@ document.addEventListener("visibilitychange", () => {
 renderMode();
 renderSound();
 $("remember").checked = store.get("remember", false);
+// ---------- Other computers ----------
+// Every PC with Remote Desktop serves this same app. The list below lets one home-screen
+// icon reach all of them: PCs found on Tailscale, plus any address added by hand.
+// Each PC asks for its own PIN once (tick "Remember this device" to skip it next time).
+const pcsDlg = $("pcsDlg");
+function savedPcs() { return store.get("computers", []); }
+async function renderPcs() {
+  const list = $("pcsList");
+  const here = location.origin + "/";
+  const rows = new Map();
+  for (const pc of store.get("foundComputers", [])) rows.set(pc.url, pc);
+  for (const pc of savedPcs()) rows.set(pc.url, Object.assign({ mine: true }, pc));
+  const draw = (note) => {
+    list.innerHTML = "";
+    const add = (pc, current) => {
+      const row = document.createElement("div");
+      row.className = "pcRow";
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = current ? "pc current" : "pc";
+      b.innerHTML = `<b></b><small></small>`;
+      b.querySelector("b").textContent = pc.name + (current ? " (this one)" : "");
+      b.querySelector("small").textContent = pc.url.replace(/^https?:\/\//, "").replace(/\/$/, "");
+      if (!current) b.onclick = () => { location.href = pc.url; };
+      row.appendChild(b);
+      if (pc.mine) {
+        const x = document.createElement("button");
+        x.type = "button"; x.className = "pcDel"; x.textContent = "✕"; x.title = "Remove";
+        x.onclick = () => { store.set("computers", savedPcs().filter((p) => p.url !== pc.url)); rows.delete(pc.url); draw(); };
+        row.appendChild(x);
+      }
+      list.appendChild(row);
+    };
+    add({ name: store.get("selfName", "This PC"), url: here }, true);
+    for (const pc of rows.values()) if (pc.url !== here) add(pc, false);
+    $("pcsMsg").textContent = note || "";
+  };
+  draw(token ? "Looking for your other computers on Tailscale…" : "");
+  if (!token) return;
+  try {
+    const r = await fetch("api/computers", { headers: { "X-Token": token }, cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    const j = await r.json();
+    store.set("selfName", j.self);
+    store.set("foundComputers", j.computers);
+    for (const pc of j.computers) rows.set(pc.url, Object.assign({}, rows.get(pc.url), pc));
+    draw(j.computers.length ? "" : "No other computers found on Tailscale. Install Remote Desktop on them, or add one by its address.");
+  } catch (e) {
+    draw("Couldn't look for other computers right now.");
+  }
+}
+function openPcs() { renderPcs(); pcsDlg.showModal(); }
+$("pcsBtn").onclick = openPcs;
+$("loginPcs").onclick = openPcs;
+$("pcAdd").onclick = () => {
+  let addr = $("pcAddr").value.trim();
+  if (!addr) return;
+  if (!/^https?:\/\//.test(addr)) addr = "https://" + addr;
+  let u;
+  try { u = new URL(addr); } catch (e) { $("pcsMsg").textContent = "That address doesn't look right."; return; }
+  if (!u.port && u.protocol === "https:") u.port = "8443";
+  const url = u.origin + "/";
+  const name = $("pcName").value.trim() || u.hostname.split(".")[0];
+  store.set("computers", savedPcs().filter((p) => p.url !== url).concat([{ name, url }]));
+  $("pcAddr").value = ""; $("pcName").value = "";
+  renderPcs();
+};
+
 if (token) showRemote(); else showLogin();
