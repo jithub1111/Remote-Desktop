@@ -59,8 +59,9 @@ print(f"installed and running (pid {first})")
 install()  # what an automatic update does
 assert answering(), "app did not come back after the update"
 second = app_pids()
-assert len(second) == 1, f"expected one running copy after the update, got {second}"
-assert second != first, "the old copy kept running"
+# A one-file PyInstaller app runs as two processes (a small launcher plus the app itself).
+assert 1 <= len(second) <= 2, f"expected one running copy after the update, got {second}"
+assert not set(first) & set(second), f"the old copy kept running: {first} -> {second}"
 print(f"update replaced the running copy (pid {first} -> {second})")
 
 subprocess.run([str(APP.parent / "unins000.exe"), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], timeout=120)
