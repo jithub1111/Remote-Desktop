@@ -2,6 +2,8 @@
 # Keeps the same file path (so Windows Firewall keeps allowing it), the PIN and settings.
 # The remote connection drops for a few seconds while the app restarts.
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'  # the progress bar makes downloads very slow
+[Net.ServicePointManager]::SecurityProtocol = 'Tls12'
 $url = 'https://github.com/jithub1111/Remote-Desktop/releases/latest/download/RemoteDesktopHost.exe'
 $path = (Get-Process RemoteDesktopHost -ErrorAction SilentlyContinue | Where-Object Path | Select-Object -First 1).Path
 if (-not $path) { $path = "$env:LOCALAPPDATA\Programs\Remote Desktop\RemoteDesktopHost.exe" }
